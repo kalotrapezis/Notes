@@ -574,6 +574,32 @@ phone/tablet mode for narrow renders.
 
 95 tests pass. Rebuilt `target/debian/notes_0.1.0-1_amd64.deb`.
 
+---
+
+## 2026-07-21 (round 10) — verified empty-state + import; FIXED delete sync
+
+**Verified (isolated render, no real data touched):** ran the app with temp
+`XDG_DATA_HOME`/`XDG_CONFIG_HOME` (the app respects them via `dirs`). Empty app →
+"No note selected"; an empty note → the Markdown cheat-sheet hint renders
+correctly. Obsidian import of `tests/fixtures/vault` via a new
+`examples/import_check.rs` (headless scan→commit): 5 notes / 2 Greek folders /
+google-keep tag / checklist preview all render; re-import idempotent (0 added).
+
+**BIG sync finding + fix.** The Android app propagates deletions via a shared
+ledger `notes/deletions.json` (`DeletionSyncManager`, format
+`{version:1, deletedNotes:[{id, deletedAt, deviceId}]}`; notes URL = `<base>/notes/`,
+default sync folder "notes"). Our desktop app was NOT writing it, so a hard
+delete on the PC left no tombstone → **the phone would RESURRECT the note**
+(zombie) on next sync. Fixed: `Store::delete` now calls new
+`Store::record_deletion(id)` which appends a tombstone to `notes/deletions.json`
+in that exact format, using `store::device_id()`. `collect()` skips
+`deletions.json` so it isn't parsed as a note. empty_trash + sweep_trash go
+through `delete()`, so they tombstone too. 1 test. Trashing (trashedAt) already
+syncs safely (file updated, not removed) — so BOTH trash and hard-delete now
+converge on the phone. Not pruning old ledger entries yet (upstream warns >1000).
+
+96 tests pass.
+
 **Shipped an earlier turn:** the empty-body placeholder is now a **Markdown cheat
 sheet** (bold/italic/strike/code/headings/lists/link/quote), dim, non-clickable
 (`can_target(false)`), toggled by buffer emptiness — helps the user learn syntax

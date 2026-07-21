@@ -136,21 +136,20 @@ full rename to "Notes"/`notes` + data migration, editor-header consolidation so
 the toolbar wraps). 95 tests pass. `notes_0.1.0-1_amd64.deb` built and sent.
 First git commit made at this checkpoint.
 
-**Requested by user, NOT yet done (do next):**
-1. **Empty the app of all notes** to verify (a) the empty-state UI hints /
-   Markdown cheat sheet render correctly, and (b) the Obsidian/Markdown import we
-   fixed works cleanly into a fresh app. NOTE: the user's real notes live in
-   `~/.local/share/Notes/` — do NOT hard-delete them; move them aside (rename the
-   folder) or use a throwaway `data_dir` so it's reversible.
-2. **Sync semantics for a PC-side delete that still exists on the phone.**
-   Investigate/confirm what happens: WebDAV is last-write-wins on `updated`, and a
-   PC delete removes the file — but the phone still has it, so on next sync the
-   phone likely RE-UPLOADS it (delete doesn't propagate; there's no tombstone).
-   Confirm against upstream behaviour and decide whether trashing (a metadata
-   flag that DOES sync) rather than hard-deleting is the right guidance. This is a
-   design question to answer, then possibly document in README/TESTING.
-3. Review the contents of `NotForGit Phone side of things/` (phone screenshots)
-   for any UI/sync clues — now gitignored.
+**DONE this round (round 10):**
+1. ✅ Empty-state hints + Obsidian import verified via an isolated instance
+   (temp XDG dirs — real notes untouched). Markdown cheat sheet renders; fixture
+   import = 5 notes / 2 Greek folders / tag / checklist, idempotent. Tool kept:
+   `examples/import_check.rs`.
+2. ✅ **Delete-sync fixed.** Upstream propagates deletes via `notes/deletions.json`;
+   we weren't writing it → phone resurrected PC-deleted notes. `Store::delete` now
+   writes the tombstone (`record_deletion`). See MEMORY round 10.
+
+**Still to do:**
+- Review `NotForGit Phone side of things/` screenshots for any UI/sync clues.
+- Consider pruning old `deletions.json` entries (upstream prunes by age; warns >1000).
+- Document the delete-vs-trash sync behaviour in README/TESTING for the user.
+- User to run the real interactive tests (test-list.md sections C/E/F/D).
 
 ---
 

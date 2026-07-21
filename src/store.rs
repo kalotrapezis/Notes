@@ -16,6 +16,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Shared deletion ledger the Android app syncs (`<notes>/deletions.json`).
+/// Listing a note id here is a tombstone that stops the phone resurrecting a
+/// note the desktop hard-deleted.
+const DELETIONS_FILE: &str = "deletions.json";
+
 pub struct Store {
     root: PathBuf,
     /// Write the `/notes-md/` mirror alongside the JSON master.
@@ -97,7 +102,46 @@ impl Store {
     /// keeps the Android app's retention sweep authoritative.
     pub fn delete(&self, id: &str) -> Result<()> {
         self.write_stamp.touch();
+        // Record a tombstone BEFORE removing the files, so a phone that still has
+        // this note deletes it on next sync instead of re-uploading it (a
+        // "zombie"). The Android app reads notes/deletions.json and skips /
+        // removes any id listed there. Without this, a hard delete on the desktop
+        // is silently undone by the phone.
+        if let Err(e) = self.record_deletion(id) {
+            eprintln!("could not record deletion tombstone for {id}: {e}");
+        }
         self.remove_files(id)
+    }
+
+    /// Appends `id` to the shared `notes/deletions.json` ledger that the Android
+    /// app's sync reads, in its exact wire format
+    /// (`{version, deletedNotes:[{id, deletedAt, deviceId}]}`). Idempotent: an id
+    /// already present is left as-is.
+    pub fn record_deletion(&self, id: &str) -> Result<()> {
+        let path = self.root.join("notes").join(DELETIONS_FILE);
+        let mut ledger: serde_json::Value = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({ "version": 1, "deletedNotes": [] }));
+
+        let records = ledger
+            .get_mut("deletedNotes")
+            .and_then(|v| v.as_array_mut())
+            .ok_or_else(|| anyhow::anyhow!("deletions.json has no deletedNotes array"))?;
+        if records.iter().any(|r| r.get("id").and_then(|v| v.as_str()) == Some(id)) {
+            return Ok(()); // already tombstoned
+        }
+        records.push(serde_json::json!({
+            "id": id,
+            "deletedAt": crate::model::now_millis(),
+            "deviceId": device_id(),
+        }));
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, serde_json::to_string_pretty(&ledger)?)?;
+        Ok(())
     }
 
     fn remove_files(&self, id: &str) -> Result<()> {
@@ -280,6 +324,10 @@ fn collect(
                 let name = entry.file_name().to_string_lossy().into_owned();
                 collect(&path, Some(&name), out, failures)?;
             }
+            continue;
+        }
+        // The deletion ledger lives in notes/ but is not a note.
+        if path.file_name().is_some_and(|n| n == DELETIONS_FILE) {
             continue;
         }
         if path.extension().is_some_and(|e| e == "json") {
@@ -648,6 +696,32 @@ mod prune_and_trash_tests {
         let mut titles: Vec<_> = store.load_all().unwrap().into_iter().map(|n| n.title).collect();
         titles.sort();
         assert_eq!(titles, vec!["live".to_string(), "recent".to_string()]);
+    }
+
+    #[test]
+    fn delete_writes_a_tombstone_the_phone_can_read() {
+        let store = Store::new(std::env::temp_dir().join(format!("sn-tomb-{}", crate::model::new_uuid()))).unwrap();
+        let note = Note { title: "bye".into(), ..Default::default() };
+        let id = note.id.clone();
+        store.save(&note).unwrap();
+        store.delete(&id).unwrap();
+
+        let ledger = std::fs::read_to_string(store.root().join("notes").join("deletions.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&ledger).unwrap();
+        assert_eq!(v["version"], 1);
+        let recs = v["deletedNotes"].as_array().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["id"], id);
+        assert!(recs[0]["deletedAt"].as_i64().unwrap() > 0);
+        assert!(recs[0]["deviceId"].as_str().unwrap().len() > 0);
+
+        // The ledger must not be loaded as a note, and deleting the same id twice
+        // must not duplicate the tombstone.
+        assert!(store.load_all().unwrap().is_empty());
+        store.record_deletion(&id).unwrap();
+        let v2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(store.root().join("notes").join("deletions.json")).unwrap()).unwrap();
+        assert_eq!(v2["deletedNotes"].as_array().unwrap().len(), 1);
     }
 
     #[test]

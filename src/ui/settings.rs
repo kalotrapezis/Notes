@@ -1,0 +1,541 @@
+//! "Server & Sync" preferences dialog and the app-level actions behind the
+//! main menu.
+
+use super::window::{server_hint, Shared, Widgets};
+use adw::prelude::*;
+use gtk::gio;
+use std::rc::Rc;
+
+pub fn install_actions(app: &adw::Application, state: &Shared, widgets: &Rc<Widgets>) {
+    let open_settings = gio::SimpleAction::new("server-settings", None);
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        open_settings.connect_activate(move |_, _| show_dialog(&state, &widgets));
+    }
+    app.add_action(&open_settings);
+
+    let open_folder = gio::SimpleAction::new("open-folder", None);
+    {
+        let state = state.clone();
+        open_folder.connect_activate(move |_, _| {
+            let path = state.borrow().config.data_dir.clone();
+            crate::open_path(&path);
+        });
+    }
+    app.add_action(&open_folder);
+
+    {
+        let empty = gio::SimpleAction::new("empty-trash", None);
+        let (state, widgets) = (state.clone(), widgets.clone());
+        empty.connect_activate(move |_, _| super::actions::confirm_empty_trash(&state, &widgets));
+        app.add_action(&empty);
+    }
+
+    {
+        let export = gio::SimpleAction::new("export-backup", None);
+        let (state, widgets) = (state.clone(), widgets.clone());
+        export.connect_activate(move |_, _| pick_and_export_backup(&state, &widgets));
+        app.add_action(&export);
+    }
+
+    // --- import actions ---
+    {
+        let keep = gio::SimpleAction::new("import-keep", None);
+        let (state, widgets) = (state.clone(), widgets.clone());
+        keep.connect_activate(move |_, _| pick_and_import_keep(&state, &widgets));
+        app.add_action(&keep);
+    }
+    {
+        let vault = gio::SimpleAction::new("import-vault", None);
+        let (state, widgets) = (state.clone(), widgets.clone());
+        vault.connect_activate(move |_, _| pick_and_import_vault(&state, &widgets));
+        app.add_action(&vault);
+    }
+
+    for (name, kind) in [
+        ("new-note", Some(crate::model::NoteType::TEXT)),
+        ("new-checklist", Some(crate::model::NoteType::CHECKLIST)),
+        ("new-folder", None),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        let (state, widgets) = (state.clone(), widgets.clone());
+        action.connect_activate(move |_, _| match kind {
+            Some(kind) => super::actions::create_note(&state, &widgets, kind),
+            None => super::actions::prompt_new_folder(&state, &widgets),
+        });
+        app.add_action(&action);
+    }
+}
+
+fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
+    let config = state.borrow().config.clone();
+
+    let dialog = adw::PreferencesDialog::builder().title("Server & Sync").build();
+
+    // Two pages → libadwaita renders a tab switcher. Automatic first so it's
+    // the default a non-technical user lands on.
+    dialog.add(&auto_page(state, widgets));
+
+    let page = adw::PreferencesPage::builder()
+        .title("Advanced")
+        .icon_name("emblem-system-symbolic")
+        .build();
+
+    // --- server group ---
+    let server_group = adw::PreferencesGroup::builder()
+        .title("WebDAV server")
+        .description(
+            "Replaces the Docker container from the upstream project — \
+             the Android app syncs directly to this machine.",
+        )
+        .build();
+
+    let bind_row = adw::ComboRow::builder()
+        .title("Listen on")
+        .model(&gtk::StringList::new(&[
+            "This computer only (127.0.0.1)",
+            "All interfaces — reachable on your LAN (0.0.0.0)",
+        ]))
+        .selected(u32::from(config.bind == "0.0.0.0"))
+        .build();
+
+    let port_row = adw::SpinRow::with_range(1024.0, 65535.0, 1.0);
+    port_row.set_title("Port");
+    port_row.set_value(f64::from(config.port));
+
+    let user_row = adw::EntryRow::builder().title("Username").text(&config.username).build();
+    let pass_row = adw::PasswordEntryRow::builder().title("Password").build();
+    pass_row.set_text(&config.password);
+
+    let autostart_row = adw::SwitchRow::builder()
+        .title("Start server on launch")
+        .active(config.autostart_server)
+        .build();
+
+    // Deliberately forget the generated credentials. The Automatic tab reuses
+    // them forever once set, so this is the only way to make it mint a fresh
+    // name / password / port next time — the "delete it" half of "only Advanced
+    // changes or deletes the server config".
+    let reset_row = adw::ActionRow::builder()
+        .title("Reset server credentials")
+        .subtitle("Stops the server and clears the saved name, password and port")
+        .build();
+    let reset_btn = gtk::Button::builder()
+        .label("Reset")
+        .valign(gtk::Align::Center)
+        .css_classes(vec!["destructive-action"])
+        .build();
+    reset_row.add_suffix(&reset_btn);
+
+    server_group.add(&widgets.server_row);
+    server_group.add(&bind_row);
+    server_group.add(&port_row);
+    server_group.add(&user_row);
+    server_group.add(&pass_row);
+    server_group.add(&autostart_row);
+    server_group.add(&reset_row);
+
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        let (bind_row, port_row, user_row, pass_row) =
+            (bind_row.clone(), port_row.clone(), user_row.clone(), pass_row.clone());
+        reset_btn.connect_clicked(move |_| {
+            super::actions::set_server_running(&state, &widgets, false);
+            {
+                let mut s = state.borrow_mut();
+                s.config.username = "noteuser".to_string();
+                s.config.password = String::new();
+                s.config.bind = "127.0.0.1".to_string();
+                let _ = s.config.save();
+            }
+            // Reflect the cleared values in the open dialog.
+            widgets.server_row.set_active(false);
+            user_row.set_text("noteuser");
+            pass_row.set_text("");
+            bind_row.set_selected(0);
+            let _ = &port_row; // port keeps its value; only credentials are secret
+            super::window::toast(&widgets, "Server credentials reset");
+        });
+    }
+
+    // Commit the credential fields to config the moment they change, not only
+    // on dialog close. The server switch lives inside this dialog, so if the
+    // password were only saved on close, flipping the switch here would read an
+    // empty password and refuse to start. (This was the "can't toggle server
+    // on" bug.)
+    {
+        let state = state.clone();
+        let (br, pr, ur, pw) = (bind_row.clone(), port_row.clone(), user_row.clone(), pass_row.clone());
+        let commit = move || {
+            let mut s = state.borrow_mut();
+            s.config.bind = if br.selected() == 1 { "0.0.0.0" } else { "127.0.0.1" }.to_string();
+            s.config.port = pr.value() as u16;
+            s.config.username = ur.text().to_string();
+            s.config.password = pw.text().to_string();
+        };
+        let c1 = commit.clone();
+        pass_row.connect_changed(move |_| c1());
+        let c2 = commit.clone();
+        user_row.connect_changed(move |_| c2());
+        let c3 = commit.clone();
+        bind_row.connect_selected_notify(move |_| c3());
+        port_row.connect_changed(move |_| commit());
+    }
+
+    let status_group = adw::PreferencesGroup::new();
+    widgets.server_status.set_text(&server_hint(
+        &config,
+        state.borrow().server.as_ref().is_some_and(|h| h.is_running()),
+    ));
+    status_group.add(&widgets.server_status);
+
+    // --- storage group ---
+    let storage_group = adw::PreferencesGroup::builder().title("Storage").build();
+    let dir_row = adw::ActionRow::builder()
+        .title("Notes folder")
+        .subtitle(config.data_dir.display().to_string())
+        .build();
+    let default_view_row = adw::ComboRow::builder()
+        .title("Open on")
+        .subtitle("Section shown when the app starts")
+        .model(&gtk::StringList::new(&["All notes", "Pinned", "Archived"]))
+        .selected(config.default_view_index() as u32)
+        .build();
+
+    let mirror_row = adw::SwitchRow::builder()
+        .title("Markdown mirror")
+        .subtitle("Also write /notes-md/ for external editors")
+        .active(config.markdown_mirror)
+        .build();
+
+    let retention_labels: Vec<&str> =
+        crate::config::Config::TRASH_RETENTION_OPTIONS.iter().map(|(l, _)| *l).collect();
+    let retention_row = adw::ComboRow::builder()
+        .title("Empty trash")
+        .subtitle("Permanently delete trashed notes after this long")
+        .model(&gtk::StringList::new(&retention_labels))
+        .selected(config.trash_retention_index())
+        .build();
+
+    storage_group.add(&default_view_row);
+    storage_group.add(&dir_row);
+    storage_group.add(&mirror_row);
+    storage_group.add(&retention_row);
+
+    page.add(&server_group);
+    page.add(&status_group);
+    page.add(&storage_group);
+    dialog.add(&page);
+
+    // Settings apply on close. Changing bind/port/credentials restarts a
+    // running server so the new values actually take effect.
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        let rows = (bind_row.clone(), port_row.clone(), user_row.clone(), pass_row.clone());
+        let (autostart_row, mirror_row) = (autostart_row.clone(), mirror_row.clone());
+        let default_view_row = default_view_row.clone();
+        let retention_row = retention_row.clone();
+        dialog.connect_closed(move |_| {
+            let (bind_row, port_row, user_row, pass_row) = &rows;
+            let restart_needed = {
+                let mut s = state.borrow_mut();
+                let old = s.config.clone();
+
+                s.config.bind = if bind_row.selected() == 1 { "0.0.0.0" } else { "127.0.0.1" }.to_string();
+                s.config.port = port_row.value() as u16;
+                s.config.username = user_row.text().to_string();
+                s.config.password = pass_row.text().to_string();
+                s.config.autostart_server = autostart_row.is_active();
+                s.config.markdown_mirror = mirror_row.is_active();
+                s.config.default_view = match default_view_row.selected() {
+                    1 => "pinned",
+                    2 => "archived",
+                    _ => "notes",
+                }
+                .to_string();
+                s.config.trash_retention_days =
+                    crate::config::Config::trash_retention_days_for(retention_row.selected());
+                s.store.markdown_mirror = s.config.markdown_mirror;
+
+                if let Err(e) = s.config.save() {
+                    eprintln!("failed to save settings: {e}");
+                }
+
+                let changed = old.bind != s.config.bind
+                    || old.port != s.config.port
+                    || old.username != s.config.username
+                    || old.password != s.config.password;
+                changed && s.server.as_ref().is_some_and(|h| h.is_running())
+            };
+
+            if restart_needed {
+                super::actions::set_server_running(&state, &widgets, false);
+                super::actions::set_server_running(&state, &widgets, true);
+            }
+        });
+    }
+
+    dialog.present(Some(&widgets.window));
+}
+
+
+/// Prompts for a destination and writes a whole-vault `.zip` backup there.
+fn pick_and_export_backup(state: &Shared, widgets: &Rc<Widgets>) {
+    let data_dir = state.borrow().config.data_dir.clone();
+    let today = &crate::model::iso8601(crate::model::now_millis())[..10];
+
+    let filter = gtk::FileFilter::new();
+    filter.add_pattern("*.zip");
+    filter.set_name(Some("Zip archive (*.zip)"));
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+
+    let dialog = gtk::FileDialog::builder()
+        .title("Save a backup of all notes")
+        .initial_name(crate::backup::suggested_filename(today))
+        .filters(&filters)
+        .build();
+
+    let widgets = widgets.clone();
+    let parent = widgets.window.clone();
+    dialog.save(Some(&parent), gio::Cancellable::NONE, move |result| {
+        let Ok(file) = result else { return }; // user cancelled
+        let Some(dest) = file.path() else { return };
+        match crate::backup::export(&data_dir, &dest) {
+            Ok(n) => super::window::toast(&widgets, &format!("Backed up {n} files to {}", dest.display())),
+            Err(e) => super::window::toast(&widgets, &format!("Backup failed: {e}")),
+        }
+    });
+}
+
+/// Prompts for a Keep Takeout `.zip` and imports it.
+fn pick_and_import_keep(state: &Shared, widgets: &Rc<Widgets>) {
+    let filter = gtk::FileFilter::new();
+    filter.add_pattern("*.zip");
+    filter.set_name(Some("Takeout archive (*.zip)"));
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+
+    let dialog = gtk::FileDialog::builder()
+        .title("Choose a Google Keep Takeout .zip")
+        .filters(&filters)
+        .build();
+
+    let (state, widgets) = (state.clone(), widgets.clone());
+    let parent = widgets.window.clone();
+    dialog.open(Some(&parent), gio::Cancellable::NONE, move |result| {
+        let Ok(file) = result else { return };
+        let Some(path) = file.path() else { return };
+        match crate::import_keep::scan_zip(&path) {
+            Ok(report) => confirm_import(&state, &widgets, report, "Google Keep"),
+            Err(e) => super::window::toast(&widgets, &format!("Could not read archive: {e}")),
+        }
+    });
+}
+
+/// Prompts for an Obsidian / Markdown folder and imports it.
+fn pick_and_import_vault(state: &Shared, widgets: &Rc<Widgets>) {
+    let dialog = gtk::FileDialog::builder().title("Choose a notes folder").build();
+
+    let (state, widgets) = (state.clone(), widgets.clone());
+    let parent = widgets.window.clone();
+    dialog.select_folder(Some(&parent), gio::Cancellable::NONE, move |result| {
+        let Ok(folder) = result else { return };
+        let Some(path) = folder.path() else { return };
+        match crate::import_md::scan_vault(&path) {
+            Ok(report) => confirm_import(&state, &widgets, report, "Markdown"),
+            Err(e) => super::window::toast(&widgets, &format!("Could not read folder: {e}")),
+        }
+    });
+}
+
+/// Shows what was found and commits only on confirmation. Nothing is written
+/// until the user says so — the scan is read-only up to this point.
+fn confirm_import(
+    state: &Shared,
+    widgets: &Rc<Widgets>,
+    report: crate::import_md::ImportReport,
+    source: &str,
+) {
+    let found = report.imported.len();
+    if found == 0 {
+        super::window::toast(widgets, &format!("No {source} notes found"));
+        return;
+    }
+
+    // How many are genuinely new vs. updates, computed against the current
+    // store so the number isn't misleading on a re-import.
+    let existing = state.borrow().store.load_all().unwrap_or_default();
+    let known: std::collections::HashSet<&str> = existing.iter().map(|n| n.id.as_str()).collect();
+    let new_count = report.imported.iter().filter(|n| !known.contains(n.id.as_str())).count();
+    let update_count = found - new_count;
+
+    let mut body = format!("Found {found} notes ({new_count} new");
+    if update_count > 0 {
+        body.push_str(&format!(", {update_count} already imported"));
+    }
+    body.push(')');
+    if !report.skipped.is_empty() {
+        body.push_str(&format!("\n{} file(s) skipped (unreadable).", report.skipped.len()));
+    }
+
+    let dialog = adw::AlertDialog::builder()
+        .heading(format!("Import from {source}?"))
+        .body(body)
+        .build();
+
+    // Let the user pick how to organise: Keep gives labels, Obsidian gives
+    // folders, and some people want the opposite. Default is source-appropriate.
+    let organize = adw::ComboRow::builder()
+        .title("Organise by")
+        .model(&gtk::StringList::new(&["As-is", "Folders", "Tags"]))
+        .selected(0)
+        .build();
+    let group = adw::PreferencesGroup::new();
+    group.add(&organize);
+    dialog.set_extra_child(Some(&group));
+
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("import", "Import");
+    dialog.set_response_appearance("import", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("import"));
+    dialog.set_close_response("cancel");
+
+    let (state, widgets) = (state.clone(), widgets.clone());
+    let parent = widgets.window.clone();
+    dialog.connect_response(None, move |_, response| {
+        if response != "import" {
+            return;
+        }
+        // Clone per invocation: the closure is Fn, and reorganize mutates.
+        let mut report = report.clone();
+        report.reorganize(match organize.selected() {
+            1 => crate::import_md::OrganizeMode::Folders,
+            2 => crate::import_md::OrganizeMode::Tags,
+            _ => crate::import_md::OrganizeMode::AsIs,
+        });
+        let (added, updated, failed) = {
+            let s = state.borrow();
+            let existing = s.store.load_all().unwrap_or_default();
+            report.commit(&s.store, &existing)
+        };
+        // Reload so the imported notes, folders and tags all appear at once.
+        {
+            let mut s = state.borrow_mut();
+            s.reload();
+        }
+        super::actions::refresh_sidebar(&state, &widgets);
+        super::actions::refresh_list(&state, &widgets);
+
+        let mut msg = format!("Imported {added} new");
+        if updated > 0 { msg.push_str(&format!(", updated {updated}")); }
+        if failed > 0 { msg.push_str(&format!(", {failed} failed")); }
+        super::window::toast(&widgets, &msg);
+    });
+    dialog.present(Some(&parent));
+}
+
+/// The "Automatic" server tab: one switch generates a friendly name + password,
+/// finds a free port, binds to the LAN and starts — then shows copy-pasteable
+/// details for the phone. No networking knowledge needed.
+fn auto_page(state: &Shared, widgets: &Rc<Widgets>) -> adw::PreferencesPage {
+    let page = adw::PreferencesPage::builder()
+        .title("Automatic")
+        .icon_name("network-wireless-symbolic")
+        .build();
+
+    let group = adw::PreferencesGroup::builder()
+        .title("Sync with your phone")
+        .description("Turn this on, then copy the details into the Android app.")
+        .build();
+
+    let switch = adw::SwitchRow::builder().title("Server running").build();
+
+    // Detail rows with a copy button each. Hidden until the server is running.
+    let make = |title: &str| -> (adw::ActionRow, gtk::Button) {
+        let btn = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .css_classes(vec!["flat"])
+            .valign(gtk::Align::Center)
+            .tooltip_text("Copy")
+            .build();
+        let row = adw::ActionRow::builder().title(title).build();
+        row.add_suffix(&btn);
+        (row, btn)
+    };
+    let (url_row, url_copy) = make("Address");
+    let (user_row, user_copy) = make("Username");
+    let (pass_row, pass_copy) = make("Password");
+
+    group.add(&switch);
+    group.add(&url_row);
+    group.add(&user_row);
+    group.add(&pass_row);
+    page.add(&group);
+
+    // Copy the row's subtitle (the value) to the clipboard.
+    let copy = |row: &adw::ActionRow, btn: &gtk::Button, widgets: &Rc<Widgets>| {
+        let (row, widgets) = (row.clone(), widgets.clone());
+        btn.connect_clicked(move |_| {
+            if let Some(text) = row.subtitle() {
+                widgets.window.clipboard().set_text(&text);
+                super::window::toast(&widgets, "Copied");
+            }
+        });
+    };
+    copy(&url_row, &url_copy, widgets);
+    copy(&user_row, &user_copy, widgets);
+    copy(&pass_row, &pass_copy, widgets);
+
+    // Fills the detail rows from current config + running state.
+    let refresh = {
+        let (state, url_row, user_row, pass_row) = (state.clone(), url_row.clone(), user_row.clone(), pass_row.clone());
+        move || {
+            let s = state.borrow();
+            let running = s.server.as_ref().is_some_and(|h| h.is_running());
+            for r in [&url_row, &user_row, &pass_row] {
+                r.set_visible(running);
+            }
+            if running {
+                url_row.set_subtitle(&crate::server::local_urls(s.config.port).join("   "));
+                user_row.set_subtitle(&s.config.username);
+                pass_row.set_subtitle(&s.config.password);
+            }
+        }
+    };
+    refresh();
+    switch.set_active(state.borrow().server.as_ref().is_some_and(|h| h.is_running()));
+
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        switch.connect_active_notify(move |sw| {
+            if sw.is_active() {
+                {
+                    let mut s = state.borrow_mut();
+                    // The server config is generated and saved exactly ONCE — the
+                    // first time the user turns this on. After that the same
+                    // name / password / port are reused on every start: the phone
+                    // has them saved, so a changing address would silently break
+                    // its sync. Only the Advanced tab edits or clears them. A
+                    // non-empty password is the "already set up" signal.
+                    if s.config.password.is_empty() {
+                        s.config.username = crate::naming::friendly_name();
+                        s.config.password = crate::naming::random_password(12);
+                        // Automatic means LAN-reachable, on a port that's free.
+                        s.config.bind = "0.0.0.0".to_string();
+                        if let Some(p) = crate::naming::find_available_port(s.config.port) {
+                            s.config.port = p;
+                        }
+                        let _ = s.config.save();
+                    }
+                }
+                super::actions::set_server_running(&state, &widgets, true);
+            } else {
+                super::actions::set_server_running(&state, &widgets, false);
+            }
+            refresh();
+        });
+    }
+
+    page
+}

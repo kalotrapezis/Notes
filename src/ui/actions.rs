@@ -254,6 +254,26 @@ pub fn connect(
         });
     }
 
+    // --- restore from trash ---
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        widgets.clone().restore_button.connect_clicked(move |_| {
+            {
+                let mut s = state.borrow_mut();
+                let Some(mut note) = s.selected_note().cloned() else { return };
+                note.trashed_at = None;
+                note.touch();
+                let _ = s.store.save(&note);
+                s.reload();
+                // The note leaves the trash view, so nothing stays selected here.
+                s.selected = None;
+            }
+            refresh_list(&state, &widgets);
+            load_editor(&state, &widgets);
+            toast(&widgets, "Restored");
+        });
+    }
+
     // --- colour swatches (built once; act on the selected note) ---
     build_color_swatches(state, widgets);
 
@@ -504,6 +524,7 @@ pub fn refresh_list(state: &Shared, widgets: &Rc<Widgets>) {
             && s.visible_notes().iter().any(|n| !n.is_pinned)
     };
     let mut last_section: Option<bool> = None;
+    let in_trash = state.borrow().filter == Filter::Trash;
 
     for note in state.borrow().visible_notes() {
         // Insert a non-selectable header when crossing the pinned→others line.
@@ -512,7 +533,7 @@ pub fn refresh_list(state: &Shared, widgets: &Rc<Widgets>) {
             last_section = Some(note.is_pinned);
         }
 
-        let inner = note_row(note);
+        let inner = note_row(note, in_trash);
         // In multi-select the row leads with a checkbox; otherwise it's just
         // the note card.
         let child: gtk::Widget = if selecting {
@@ -923,6 +944,15 @@ pub fn load_editor(state: &Shared, widgets: &Rc<Widgets>) {
             } else {
                 "Archive note"
             }));
+            // In the trash: offer Restore, and the trash button becomes the
+            // permanent delete.
+            let trashed = note.is_trashed();
+            widgets.restore_button.set_visible(trashed);
+            widgets.delete_button.set_tooltip_text(Some(if trashed {
+                "Delete permanently"
+            } else {
+                "Move to trash"
+            }));
         }
         None => {
             widgets.editor_page.set_title("");
@@ -933,6 +963,7 @@ pub fn load_editor(state: &Shared, widgets: &Rc<Widgets>) {
             widgets.buffer.end_irreversible_action();
             widgets.pin_button.set_active(false);
             widgets.archive_button.set_active(false);
+            widgets.restore_button.set_visible(false);
         }
     }
 

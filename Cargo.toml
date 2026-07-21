@@ -1,6 +1,6 @@
 [package]
 name = "notes"
-version = "0.0.1-beta.3"
+version = "0.0.1-beta.4"
 edition = "2021"
 description = "GTK4 notes app for Linux that also hosts a WebDAV sync server"
 license = "AGPL-3.0-or-later"

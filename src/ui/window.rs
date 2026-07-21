@@ -85,10 +85,15 @@ pub struct AppState {
 
 impl AppState {
     pub fn visible_notes(&self) -> Vec<&Note> {
+        // Searching from the All-notes view is global: it looks everywhere,
+        // including archived and trashed notes, so a match is never hidden by the
+        // current view. Other views keep search scoped to that view.
+        let global_search = self.filter == Filter::Notes && !self.query.trim().is_empty();
         let mut visible = self
             .notes
             .iter()
             .filter(|n| match self.filter {
+                _ if global_search => true,
                 Filter::Notes => !n.is_trashed() && !n.is_archived(),
                 Filter::Pinned => !n.is_trashed() && !n.is_archived() && n.is_pinned,
                 Filter::Archived => !n.is_trashed() && n.is_archived(),
@@ -98,9 +103,11 @@ impl AppState {
                         && !n.is_archived()
                         && n.folder_name.as_deref() == self.folder.as_deref()
                 }
+                // A tag spans everything except trash — archived notes keep their
+                // tags and must still show under them, or the count reads 0 while
+                // the notes plainly exist.
                 Filter::Tag => {
                     !n.is_trashed()
-                        && !n.is_archived()
                         && match (&self.tag, &n.labels) {
                             (Some(tag), Some(labels)) => labels.iter().any(|l| l == tag),
                             _ => false,
@@ -110,11 +117,18 @@ impl AppState {
             .filter(|n| note_matches(n, &self.query))
             .collect::<Vec<_>>();
         // Sort here, not just on load: pinning a note in memory must re-order
-        // the list immediately, without waiting for a reload.
+        // the list immediately, without waiting for a reload. In the trash,
+        // pinning is meaningless — every note is equal there — so sort purely by
+        // recency and ignore the pin flag.
+        let in_trash = self.filter == Filter::Trash;
         visible.sort_by(|a, b| {
-            b.is_pinned
-                .cmp(&a.is_pinned)
-                .then(b.updated_at.cmp(&a.updated_at))
+            if in_trash {
+                b.updated_at.cmp(&a.updated_at)
+            } else {
+                b.is_pinned
+                    .cmp(&a.is_pinned)
+                    .then(b.updated_at.cmp(&a.updated_at))
+            }
         });
         visible
     }
@@ -135,12 +149,13 @@ impl AppState {
         self.notes.iter_mut().find(|n| n.id == id)
     }
 
-    /// Distinct tags across live notes, with how many notes carry each.
-    /// Sorted by name so the sidebar order is stable between refreshes.
+    /// Distinct tags across all notes except trash, with how many notes carry
+    /// each. Archived notes are counted — they keep their tags — so the count
+    /// matches what the tag view shows. Sorted by name for a stable order.
     pub fn all_tags(&self) -> Vec<(String, usize)> {
         use std::collections::BTreeMap;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for note in self.notes.iter().filter(|n| !n.is_trashed() && !n.is_archived()) {
+        for note in self.notes.iter().filter(|n| !n.is_trashed()) {
             for label in note.labels.iter().flatten() {
                 let label = label.trim();
                 if !label.is_empty() {
@@ -262,6 +277,8 @@ pub struct Widgets {
     pub outer_split: adw::NavigationSplitView,
     pub pin_button: gtk::ToggleButton,
     pub archive_button: gtk::ToggleButton,
+    pub restore_button: gtk::Button,
+    pub delete_button: gtk::Button,
     pub server_row: adw::SwitchRow,
     pub server_status: gtk::Label,
     pub toasts: adw::ToastOverlay,
@@ -628,6 +645,14 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         .icon_name("user-trash-symbolic")
         .tooltip_text("Move to trash")
         .build();
+    // Shown only while a trashed note is open (set in load_editor): the way back
+    // out of the trash. A labelled button so it's unmistakable next to the
+    // now-"delete permanently" trash button.
+    let restore_button = gtk::Button::builder()
+        .label("Restore")
+        .tooltip_text("Restore from trash")
+        .visible(false)
+        .build();
     // The three secondary note actions (colour, move-to-folder, archive) live
     // behind one overflow button rather than each taking a header slot. With all
     // of them plus the app menu in the header, the editor's minimum width was
@@ -665,6 +690,7 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     let editor_header = adw::HeaderBar::new();
     editor_header.pack_start(&undo_button);
     editor_header.pack_start(&redo_button);
+    editor_header.pack_start(&restore_button);
     editor_header.pack_end(&delete_button);
     editor_header.pack_end(&overflow_button);
     editor_header.pack_end(&inline_slot);
@@ -810,6 +836,8 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         inner_split: inner_split.clone(),
         outer_split: outer_split.clone(),
         pin_button: pin_button.clone(),
+        restore_button: restore_button.clone(),
+        delete_button: delete_button.clone(),
         archive_button: archive_button.clone(),
         server_row,
         server_status,
@@ -1103,14 +1131,21 @@ mod tests {
     }
 
     #[test]
-    fn search_applies_on_top_of_the_active_filter() {
+    fn search_from_all_notes_is_global_but_scoped_elsewhere() {
         let archived = Note { archived_at: Some(now_millis()), ..note("Archived recipe") };
-        let mut state = state_with(vec![note("Active recipe"), archived, note("Active plan")]);
+        let trashed = Note { trashed_at: Some(now_millis()), ..note("Trashed recipe") };
+        let mut state =
+            state_with(vec![note("Active recipe"), archived, trashed, note("Active plan")]);
 
+        // From "All notes", a search looks everywhere — including archived and
+        // trashed — so a match is never hidden by the current view.
         state.query = "recipe".into();
         state.filter = Filter::Notes;
-        assert_eq!(titles(&state), vec!["Active recipe"]);
+        let mut got = titles(&state);
+        got.sort();
+        assert_eq!(got, vec!["Active recipe", "Archived recipe", "Trashed recipe"]);
 
+        // In a specific view, search stays scoped to that view.
         state.filter = Filter::Archived;
         assert_eq!(titles(&state), vec!["Archived recipe"]);
     }
@@ -1136,7 +1171,7 @@ mod tests {
 /// Colour is the mobile app's main visual signal, so it tints the whole row
 /// rather than sitting in a corner swatch. The CSS class is installed by
 /// [`super::actions::install_color_css`].
-pub fn note_row(note: &Note) -> gtk::Widget {
+pub fn note_row(note: &Note, in_trash: bool) -> gtk::Widget {
     let title = if note.title.trim().is_empty() {
         "Untitled".to_string()
     } else {
@@ -1150,7 +1185,11 @@ pub fn note_row(note: &Note) -> gtk::Widget {
         .build();
 
     let suffix = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    if note.is_pinned {
+    // In the trash, every note carries a trash icon (they're all equal there and
+    // heading for deletion) and pinning is irrelevant, so it's not shown.
+    if in_trash {
+        suffix.append(&gtk::Image::from_icon_name("user-trash-symbolic"));
+    } else if note.is_pinned {
         suffix.append(&gtk::Image::from_icon_name("view-pin-symbolic"));
     }
     suffix.append(
@@ -1213,12 +1252,27 @@ mod tag_tests {
             Note { trashed_at: Some(now_millis()), ..tagged("d", &["gone"]) },
         ]);
 
-        // Archived and trashed notes must not inflate the counts, and a tag
-        // that exists only on them shouldn't appear at all.
+        // Archived notes keep their tags and ARE counted (c is archived but still
+        // carries "work"), so work == 3. Only trashed notes are excluded, so the
+        // "gone" tag that lives only on a trashed note doesn't appear.
         assert_eq!(
             state.all_tags(),
-            vec![("urgent".to_string(), 1), ("work".to_string(), 2)]
+            vec![("urgent".to_string(), 1), ("work".to_string(), 3)]
         );
+    }
+
+    #[test]
+    fn tag_view_includes_archived_notes() {
+        let mut state = state_with(vec![
+            tagged("live", &["work"]),
+            Note { archived_at: Some(now_millis()), ..tagged("archived", &["work"]) },
+            Note { trashed_at: Some(now_millis()), ..tagged("trashed", &["work"]) },
+        ]);
+        state.apply_target(&SidebarTarget::Tag("work".into()));
+        let mut titles: Vec<_> = state.visible_notes().iter().map(|n| n.title.clone()).collect();
+        titles.sort();
+        // Archived shows under the tag; trashed does not.
+        assert_eq!(titles, vec!["archived".to_string(), "live".to_string()]);
     }
 
     #[test]

@@ -312,8 +312,12 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Notes")
-        .default_width(1100)
-        .default_height(720)
+        .default_width(1280)
+        .default_height(760)
+        // Absolute floor: below ~500px the single-pane layout starts to break
+        // (search bar / list overflow), so the window can't be shrunk past it.
+        .width_request(500)
+        .height_request(500)
         .build();
 
     // Pill styling for the formatting toolbar: a rounded, subtly-filled bar.
@@ -630,21 +634,29 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     // editor shrink and the toolbar wrap. The button widgets are unchanged, so
     // their existing wiring (colour swatches, folder list, archive toggle) all
     // still works — they're just reparented into this popover.
+    // colour + move + archive live together and adapt to width: shown inline in
+    // the header on a wide (desktop, ≥1175px) window where there's room, and
+    // collapsed behind the ⋮ overflow button when narrower. `overflow_box` is
+    // reparented between `inline_slot` (header) and `overflow_popover` by a
+    // breakpoint below — see the header-actions breakpoint. The button widgets
+    // and their wiring are unchanged either way.
     let overflow_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(4)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(6)
-        .margin_end(6)
         .build();
     overflow_box.append(&color_button);
     overflow_box.append(&move_button);
     overflow_box.append(&archive_button);
+    // Stable header position for the inline buttons; the box is moved in/out of
+    // this rather than re-packed, so it never disturbs the pack order.
+    let inline_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    inline_slot.append(&overflow_box); // wide default: inline
+    let overflow_popover = gtk::Popover::new();
     let overflow_button = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .tooltip_text("More note actions")
-        .popover(&gtk::Popover::builder().child(&overflow_box).build())
+        .popover(&overflow_popover)
+        .visible(false) // wide default: hidden
         .build();
 
     let editor_header = adw::HeaderBar::new();
@@ -652,6 +664,7 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     editor_header.pack_start(&redo_button);
     editor_header.pack_end(&delete_button);
     editor_header.pack_end(&overflow_button);
+    editor_header.pack_end(&inline_slot);
     editor_header.pack_end(&pin_button);
     editor_header.pack_end(&save_indicator);
 
@@ -701,26 +714,64 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     // condition stops matching, so the wide default (all three panes) needs no
     // explicit setter.
     //
-    //   ≥ 860px  desktop — sidebar | list | editor
-    //   500–860  tablet  — sidebar | (list⇄editor, with a back button)
-    //   < 500px  phone   — one pane at a time (sidebar → list → editor)
+    //   ≥ 1200px desktop — sidebar | list | editor (three panes)
+    //   701–1199 tablet   — sidebar | (list⇄editor, with a back button)
+    //   ≤ 700px  phone    — one pane at a time (sidebar → list → editor)
+    //
+    // Widths measured in PixelRuller: a full three-pane view needs ~1200px, and
+    // a two-pane view needs ~701px, before the panes start to overflow. Below
+    // each threshold we drop to the simpler layout rather than break. Absolute
+    // floor is the window's 500×500 minimum.
     let tablet = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        860.0,
+        1199.0,
         adw::LengthUnit::Px,
     ));
     tablet.add_setter(&inner_split, "collapsed", Some(&true.to_value()));
 
     let phone = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        500.0,
+        700.0,
         adw::LengthUnit::Px,
     ));
     phone.add_setter(&inner_split, "collapsed", Some(&true.to_value()));
     phone.add_setter(&outer_split, "collapsed", Some(&true.to_value()));
 
+    // Editor header actions: inline in desktop mode (≥1200px), collapsed behind
+    // the ⋮ overflow below that — in tablet/phone the editor pane can be narrow
+    // enough that the three buttons would clip. Reparent `overflow_box` between
+    // the inline slot and the overflow popover on cross.
+    let header_narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        1199.0,
+        adw::LengthUnit::Px,
+    ));
+    {
+        let (slot, pop, obox, btn) =
+            (inline_slot.clone(), overflow_popover.clone(), overflow_box.clone(), overflow_button.clone());
+        header_narrow.connect_apply(move |_| {
+            if obox.parent().as_ref() != Some(pop.upcast_ref::<gtk::Widget>()) {
+                slot.remove(&obox);
+                pop.set_child(Some(&obox));
+            }
+            btn.set_visible(true);
+        });
+    }
+    {
+        let (slot, pop, obox, btn) =
+            (inline_slot.clone(), overflow_popover.clone(), overflow_box.clone(), overflow_button.clone());
+        header_narrow.connect_unapply(move |_| {
+            if obox.parent().as_ref() != Some(slot.upcast_ref::<gtk::Widget>()) {
+                pop.set_child(None::<&gtk::Widget>);
+                slot.append(&obox);
+            }
+            btn.set_visible(false);
+        });
+    }
+
     window.add_breakpoint(tablet);
     window.add_breakpoint(phone);
+    window.add_breakpoint(header_narrow);
 
     let widgets = Rc::new(Widgets {
         window: window.clone(),

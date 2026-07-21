@@ -47,20 +47,22 @@ pub fn connect(
             if state.borrow().rebuilding {
                 return;
             }
-            let id = row.and_then(|r| unsafe { r.data::<String>("note-id") }.map(|p| unsafe { p.as_ref().clone() }));
             if state.borrow().selecting {
-                if let Some(id) = id {
-                    {
-                        let mut s = state.borrow_mut();
-                        if !s.checked.insert(id.clone()) {
-                            s.checked.remove(&id);
-                        }
-                    }
-                    update_bulk_bar(&state, &widgets);
-                    refresh_list(&state, &widgets);
+                // Multi-select: clicking the row body toggles the row's checkbox,
+                // whose own handler updates `checked` and the count. (Clicking the
+                // checkbox directly does the same thing without coming through
+                // here.) The checkbox is the single source of truth.
+                if let Some(check) = row
+                    .and_then(|r| r.child())
+                    .and_downcast::<gtk::Box>()
+                    .and_then(|b| b.first_child())
+                    .and_downcast::<gtk::CheckButton>()
+                {
+                    check.set_active(!check.is_active());
                 }
                 return;
             }
+            let id = row.and_then(|r| unsafe { r.data::<String>("note-id") }.map(|p| unsafe { p.as_ref().clone() }));
             state.borrow_mut().selected = id;
             load_editor(&state, &widgets);
         });
@@ -519,6 +521,21 @@ pub fn refresh_list(state: &Shared, widgets: &Rc<Widgets>) {
                 .active(checked.contains(&note.id))
                 .can_focus(false)
                 .build();
+            {
+                let (state, widgets) = (state.clone(), widgets.clone());
+                let id = note.id.clone();
+                check.connect_toggled(move |c| {
+                    {
+                        let mut s = state.borrow_mut();
+                        if c.is_active() {
+                            s.checked.insert(id.clone());
+                        } else {
+                            s.checked.remove(&id);
+                        }
+                    }
+                    update_bulk_bar(&state, &widgets);
+                });
+            }
             hbox.append(&check);
             inner.set_hexpand(true);
             hbox.append(&inner);

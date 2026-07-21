@@ -1125,12 +1125,32 @@ pub fn connect_bulk(
     state: &Shared,
     widgets: &Rc<Widgets>,
     select_toggle: &gtk::ToggleButton,
+    select_all: &gtk::CheckButton,
     bulk_move: &gtk::Button,
     bulk_archive: &gtk::Button,
     bulk_delete: &gtk::Button,
 ) {
+    // Select-all / none: tick every currently-visible note, or clear.
     {
         let (state, widgets) = (state.clone(), widgets.clone());
+        select_all.connect_toggled(move |btn| {
+            let want_all = btn.is_active();
+            let ids: Vec<String> =
+                state.borrow().visible_notes().iter().map(|n| n.id.clone()).collect();
+            {
+                let mut s = state.borrow_mut();
+                if want_all {
+                    s.checked = ids.into_iter().collect();
+                } else {
+                    s.checked.clear();
+                }
+            }
+            update_bulk_bar(&state, &widgets);
+            refresh_list(&state, &widgets);
+        });
+    }
+    {
+        let (state, widgets, select_all) = (state.clone(), widgets.clone(), select_all.clone());
         select_toggle.connect_toggled(move |btn| {
             let on = btn.is_active();
             {
@@ -1138,6 +1158,9 @@ pub fn connect_bulk(
                 s.selecting = on;
                 s.checked.clear();
             }
+            // Leaving the select-all in a stale "all ticked" state would be a lie
+            // once checked is cleared, so reset it whenever the mode toggles.
+            select_all.set_active(false);
             // Reflect what the bulk archive button will do in this view.
             let unarchiving = state.borrow().filter == Filter::Archived;
             widgets.bulk_archive.set_icon_name(if unarchiving {

@@ -403,6 +403,7 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     list_header.pack_end(&list_menu);
 
     // Bulk action bar: only visible in multi-select mode.
+    let bulk_select_all = gtk::CheckButton::builder().tooltip_text("Select all / none").build();
     let bulk_move = gtk::Button::builder().icon_name("folder-symbolic").tooltip_text("Move to folder").build();
     let bulk_archive = gtk::Button::builder().icon_name("view-conceal-symbolic").tooltip_text("Archive selected").build();
     let bulk_delete = gtk::Button::builder().icon_name("user-trash-symbolic").tooltip_text("Delete selected").build();
@@ -414,6 +415,7 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         .margin_start(12).margin_end(6).margin_top(4).margin_bottom(4)
         .visible(false)
         .build();
+    bulk_bar.append(&bulk_select_all);
     bulk_bar.append(&bulk_label);
     bulk_bar.append(&bulk_move);
     bulk_bar.append(&bulk_archive);
@@ -635,11 +637,13 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     // their existing wiring (colour swatches, folder list, archive toggle) all
     // still works — they're just reparented into this popover.
     // colour + move + archive live together and adapt to width: shown inline in
-    // the header on a wide (desktop, ≥1175px) window where there's room, and
-    // collapsed behind the ⋮ overflow button when narrower. `overflow_box` is
-    // reparented between `inline_slot` (header) and `overflow_popover` by a
-    // breakpoint below — see the header-actions breakpoint. The button widgets
-    // and their wiring are unchanged either way.
+    // the header in desktop mode (≥1200px) where there's room, and collapsed
+    // behind the ⋮ overflow button below that. `overflow_box` is reparented
+    // between `inline_slot` (header) and `overflow_popover` by the desktop
+    // breakpoint below. The button widgets and their wiring are unchanged either
+    // way. DEFAULT here is the collapsed (⋮) state — the desktop breakpoint
+    // switches to inline, so phone/tablet (where no breakpoint or a MaxWidth one
+    // is active) correctly keep the overflow.
     let overflow_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(4)
@@ -650,14 +654,13 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     // Stable header position for the inline buttons; the box is moved in/out of
     // this rather than re-packed, so it never disturbs the pack order.
     let inline_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    inline_slot.append(&overflow_box); // wide default: inline
     let overflow_popover = gtk::Popover::new();
+    overflow_popover.set_child(Some(&overflow_box)); // default: collapsed (⋮)
     let overflow_button = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .tooltip_text("More note actions")
         .popover(&overflow_popover)
-        .visible(false) // wide default: hidden
-        .build();
+        .build(); // default: visible (⋮ shown)
 
     let editor_header = adw::HeaderBar::new();
     editor_header.pack_start(&undo_button);
@@ -715,12 +718,13 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     // explicit setter.
     //
     //   ≥ 1200px desktop — sidebar | list | editor (three panes)
-    //   701–1199 tablet   — sidebar | (list⇄editor, with a back button)
-    //   ≤ 700px  phone    — one pane at a time (sidebar → list → editor)
+    //   900–1199 tablet   — sidebar | (list⇄editor, with a back button)
+    //   < 900px  phone    — one pane at a time (sidebar → list → editor)
     //
-    // Widths measured in PixelRuller: a full three-pane view needs ~1200px, and
-    // a two-pane view needs ~701px, before the panes start to overflow. Below
-    // each threshold we drop to the simpler layout rather than break. Absolute
+    // IMPORTANT: AdwWindow applies only ONE breakpoint at a time (the matching
+    // one), so these must not overlap-and-shadow each other. The two collapse
+    // breakpoints use MaxWidth; the header breakpoint uses MinWidth 1200 so its
+    // range is disjoint from them and it never shadows the collapse. Absolute
     // floor is the window's 500×500 minimum.
     let tablet = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
@@ -731,36 +735,26 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
 
     let phone = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        700.0,
+        899.0,
         adw::LengthUnit::Px,
     ));
     phone.add_setter(&inner_split, "collapsed", Some(&true.to_value()));
     phone.add_setter(&outer_split, "collapsed", Some(&true.to_value()));
 
-    // Editor header actions: inline in desktop mode (≥1200px), collapsed behind
-    // the ⋮ overflow below that — in tablet/phone the editor pane can be narrow
-    // enough that the three buttons would clip. Reparent `overflow_box` between
-    // the inline slot and the overflow popover on cross.
-    let header_narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
-        adw::BreakpointConditionLengthType::MaxWidth,
-        1199.0,
+    // Editor header actions: inline only in desktop mode (≥1200px). Uses MinWidth
+    // so it's disjoint from the collapse breakpoints above. The header's built
+    // default is the collapsed ⋮ state, so phone/tablet keep the overflow; this
+    // breakpoint expands it to inline when the window is wide enough.
+    let desktop = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MinWidth,
+        1200.0,
         adw::LengthUnit::Px,
     ));
     {
         let (slot, pop, obox, btn) =
             (inline_slot.clone(), overflow_popover.clone(), overflow_box.clone(), overflow_button.clone());
-        header_narrow.connect_apply(move |_| {
-            if obox.parent().as_ref() != Some(pop.upcast_ref::<gtk::Widget>()) {
-                slot.remove(&obox);
-                pop.set_child(Some(&obox));
-            }
-            btn.set_visible(true);
-        });
-    }
-    {
-        let (slot, pop, obox, btn) =
-            (inline_slot.clone(), overflow_popover.clone(), overflow_box.clone(), overflow_button.clone());
-        header_narrow.connect_unapply(move |_| {
+        desktop.connect_apply(move |_| {
+            // Expand to inline.
             if obox.parent().as_ref() != Some(slot.upcast_ref::<gtk::Widget>()) {
                 pop.set_child(None::<&gtk::Widget>);
                 slot.append(&obox);
@@ -768,10 +762,24 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
             btn.set_visible(false);
         });
     }
+    {
+        let (slot, pop, obox, btn) =
+            (inline_slot.clone(), overflow_popover.clone(), overflow_box.clone(), overflow_button.clone());
+        desktop.connect_unapply(move |_| {
+            // Collapse back to the ⋮ overflow.
+            if obox.parent().as_ref() != Some(pop.upcast_ref::<gtk::Widget>()) {
+                slot.remove(&obox);
+                pop.set_child(Some(&obox));
+            }
+            btn.set_visible(true);
+        });
+    }
 
+    // Order matters: phone after tablet so it wins where both match (< 900px);
+    // desktop is disjoint (MinWidth) so its position is irrelevant.
     window.add_breakpoint(tablet);
     window.add_breakpoint(phone);
-    window.add_breakpoint(header_narrow);
+    window.add_breakpoint(desktop);
 
     let widgets = Rc::new(Widgets {
         window: window.clone(),
@@ -809,7 +817,7 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     });
 
     super::actions::connect(&state, &widgets, &new_button, &delete_button);
-    super::actions::connect_bulk(&state, &widgets, &select_toggle, &bulk_move, &bulk_archive, &bulk_delete);
+    super::actions::connect_bulk(&state, &widgets, &select_toggle, &bulk_select_all, &bulk_move, &bulk_archive, &bulk_delete);
     super::actions::refresh_sidebar(&state, &widgets);
     // Bound to its own statement: an `if let` on `state.borrow()` keeps the
     // borrow alive through the body, and the `borrow_mut()` below panics.

@@ -610,3 +610,73 @@ while typing. Title placeholder is "Note title". 89 tests pass.
 isn't it working" confusion (window still said "Simple Notes" pre-rename). And:
 **do not GUI-test with xdotool** — the user does the testing; only run `cargo
 test` + offscreen renders to sanity-check layout.
+
+---
+
+## 2026-07-22 — beta packaging + user-testing rounds (beta1→beta5)
+
+Now shipping the user `.deb` betas (`notes_0.0.1~beta.N-1_amd64.deb` via
+`cargo-deb`); they install and test on their real desktop (a WM, unlike Xvfb).
+Version is `0.0.1-beta.N` → Debian `0.0.1~beta.N` (sorts before the eventual
+0.0.1). Each round = user reports bugs, I fix, rebuild the beta. **97 tests pass.**
+
+**Adaptive layout — the big lesson: `AdwWindow` applies only ONE breakpoint at a
+time.** A header breakpoint at the same `MaxWidth` as the tablet one *shadowed*
+the pane-collapse entirely — nothing collapsed, the editor just overflowed. Fix:
+give each concern a disjoint range. Final thresholds (set by the user, measured in
+PixelRuller): **phone < 900, tablet 900–1199, desktop ≥ 1200**; window floor
+**500×500** (`width_request`/`height_request`); default opens 1280 (3-pane).
+Collapse via two `MaxWidth` breakpoints (tablet 1199 → inner collapsed; phone 899
+→ both collapsed, added AFTER tablet so it wins the overlap). The editor header's
+inline-vs-⋮ overflow is driven by a DISJOINT `MinWidth 1200` desktop breakpoint
+(apply→inline, unapply→⋮; built default = ⋮), reparenting `overflow_box` between
+an inline slot and the ⋮ popover via `connect_apply`/`connect_unapply`. Verified
+collapse by render at 750/1000/1280.
+
+**Xvfb gotcha reconfirmed:** no WM on `:99`, so the window can't shrink below its
+content's natural width — `default_width` only sets the *open* size; to test a
+width, temporarily edit `default_width`, render, revert. Small-width collapse is
+only truly testable on the user's machine.
+
+**Multi-select was broken:** the row `CheckButton` had NO toggle handler, so
+`checked` stayed empty → "0 selected", bulk actions were no-ops, "can't select
+pinned". Fix: checkbox `connect_toggled` is the source of truth; clicking the row
+body toggles the checkbox (routes through it). Added a **select-all/none**
+`CheckButton` to the bulk bar (`connect_bulk` gained a param).
+
+**Tags & search scope widened (user reports):** tags now span everything EXCEPT
+trash — archived notes keep their tags, so `all_tags()` and `Filter::Tag` include
+archived (were excluding it → count read 0). Search from **Home** is GLOBAL when a
+query is present (`global_search` guard in `visible_notes`): matches archived +
+trashed too, since you search when you don't know where a note lives. Other views
+keep search scoped.
+
+**Folders are now EXCLUSIVE:** a foldered note no longer shows in Home
+(`Filter::Notes` also requires `folder_name` empty) — it lives only in its folder,
+under its tags, and in a global search. This reverses the earlier "foldered notes
+also appear in All notes is correct" decision — the user found it pointless.
+Removed the editor's move-to-folder button (duplicated bulk select-mode move);
+deleted `build_move_popover` + `move_selected_to_folder`. Folder creation stays in
+the list header (+ ⋮ menu).
+
+**"All notes" → "Home"** everywhere (sidebar row, list title, default-view
+setting) — with folders exclusive, "All notes" was a lie.
+
+**Trash view fixes:** every note shows a trash icon (not a pin); pinning no longer
+reorders trash (sort by recency only); a **Restore** button (`restore_button`,
+labelled, in the editor header pack_start) appears for a trashed note and clears
+`trashedAt`; the trash button's tooltip becomes "Delete permanently". `note_row`
+gained an `in_trash: bool` param.
+
+**Empty-state guide:** the empty editor pane is now a "Welcome to Notes"
+StatusPage with a `child` guide (adw::Clamp + markup Label) covering the editor
+bar and list bar tools — first-run help. Kept accurate to the CURRENT toolbar (no
+folder button).
+
+**Delete-sync tombstone (carried from round 10, in every beta):** `Store::delete`
+writes `notes/deletions.json` so the phone removes rather than resurrects.
+
+**License flag, unresolved:** repo `kalotrapezis/Notes` is AGPL-3.0 (matches
+Cargo.toml). GitHub push NOT done yet — waiting for the user to bless a build as
+v0.0.1, then README (feature cards + screenshots + problem statement) + first
+release. Ask before pushing (public publish).

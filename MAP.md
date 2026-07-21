@@ -7,7 +7,7 @@ for f in $(find src -name '*.rs'); do echo "### $f"; \
   grep -nE '^(pub )?(fn|struct|enum|impl|const|type) |^    pub fn ' "$f"; done
 ```
 
-Tests omitted here — see PLAN.md for coverage. **95 tests pass** as of this writing.
+Tests omitted here — see PLAN.md for coverage. **97 tests pass** as of this writing.
 
 ---
 
@@ -31,6 +31,9 @@ Tests omitted here — see PLAN.md for coverage. **95 tests pass** as of this wr
 | 131 | `create_folder` | Makes a folder dir in both trees |
 | 151/160 | `move_note`, `delete_folder` | Move relocates files; delete folder moves notes to top level first |
 | 180 | `prune_folder_if_empty` | Auto-removes a folder that lost its last note |
+| 98 | `delete` | Hard-delete; also writes a `notes/deletions.json` tombstone via `record_deletion` so the phone doesn't resurrect it |
+| — | `record_deletion` | Appends `{id, deletedAt, deviceId}` to the shared `notes/deletions.json` ledger (upstream format). `collect()` skips this file |
+| — | `migrate_legacy_dirs` / `legacy_data_dir` | One-time move of the old `simple-notes-desktop` config/data dirs → `Notes` on first launch |
 | 196 | `empty_trash` | Permanently deletes all trashed notes |
 | ~207 | `sweep_trash` | Hard-deletes trash older than N days; `0` = keep forever. Runs once at launch |
 | 210 | `delete_tag` | Strips a label from every note (notes kept) |
@@ -84,9 +87,12 @@ For the future dual edit/view mode. `parse` (md → marker-free text + spans), `
 |---|---|---|
 | 14/27 | `Filter`, `SidebarTarget` | Active view; what a sidebar row selects (encoded on the row, not by index) |
 | 62 | `AppState` | store, notes, selection, filter, multi-select `checked`, server handle |
-| 87 | `visible_notes` | Filter + search + pinned-first sort |
+| 87 | `visible_notes` | Filter + search + pinned-first sort. Home = loose notes only (foldered excluded); global search when a query is set from Home; trash sorts by recency (no pin) |
+| — | `all_tags` | Tag counts across all-but-trash (archived included) |
 | 233/270 | `Widgets`, `build` | Handles the action layer needs; constructs the whole window |
-| — | breakpoints (in `build`) | ≥860 desktop / 500–860 tablet / <500 phone via `adw::Breakpoint` |
+| — | breakpoints (in `build`) | phone <900 / tablet 900–1199 / desktop ≥1200; window floor 500×500. Two `MaxWidth` collapse breakpoints + a disjoint `MinWidth 1200` desktop breakpoint that reparents the editor header's colour/archive between inline and the ⋮ overflow (AdwWindow applies only ONE breakpoint — disjoint ranges are mandatory) |
+| — | `restore_button` / `note_row(note, in_trash)` | Editor "Restore" button (shown for trashed notes); trash rows show a trash icon not a pin |
+| — | empty-state guide (in `build`) | "Welcome to Notes" StatusPage `child` = adw::Clamp + markup Label tour of the tools |
 | 784 | `apply_source_style` | GtkSourceView scheme, follows light/dark |
 | 1048 | `note_row` | List row: colour tint, pin/checklist icon, relative time |
 | 1308–1360 | `md_wrap`/`md_line_prefix`/`md_transform`/`build_format_toolbar` | Formatting toolbar (inserts markdown). `build_format_toolbar` returns an `adw::WrapBox` — wraps to extra rows on a narrow editor, one row when wide (needs adw feature `v1_7`) |
@@ -102,8 +108,8 @@ For the future dual edit/view mode. `parse` (md → marker-free text + spans), `
 | 871 | `load_editor` | Populates editor; `set_show_content(true)` for phone nav |
 | 935 | `start_watching` | inotify → reload on foreign change |
 | 1020/1059 | `create_note`, `prompt_new_folder` | New note/checklist; folder dialog |
-| 1108 | `connect_bulk` | Multi-select bar: bulk archive/unarchive (context-aware), move, trash |
-| 1199/1319 | `prompt_move_to_folder`, `build_move_popover` | Bulk + single move-to-folder |
+| 1108 | `connect_bulk` | Multi-select bar: select-all/none, bulk archive/unarchive (context-aware), move, trash |
+| — | `prompt_move_to_folder` | Bulk move-to-folder. (Single-note `build_move_popover`/`move_selected_to_folder` were REMOVED — the editor move button duplicated bulk move) |
 | 1254 | `build_color_swatches` | 12-swatch Keep palette + clear |
 | 1431 | `attach_row_menu` | Visible ⋮ on folder/tag rows → delete |
 | 1564 | `confirm_empty_trash` | Empty-trash confirm dialog |

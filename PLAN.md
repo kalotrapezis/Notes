@@ -29,7 +29,15 @@ data format, same feature set, no Docker.
 | **Trash retention sweep** | `Store::sweep_trash(days)` deletes trash past the window; runs once at launch; `0` = keep forever (default). Settings dropdown (Never / 7 / 30 / 90 days). 4 tests |
 | **Backup export** | `backup::export(data_dir, dest)` zips the whole vault; ⋮ menu → "Back up all notes…" → save dialog (dated default name). Round-trip test proves bytes + paths + Greek survive; skips unreadable entries. 3 tests |
 | **Wrapping format toolbar** | `adw::WrapBox` (libadwaita 1.7 feature `v1_7`) replaces the horizontal `ScrolledWindow`: one row when the editor is wide, wraps to 2–3 rows when narrow — no button ever hidden behind a scroll. Verified by render at wide + default width |
-| Builds clean, 95/95 tests pass | `cargo test` |
+| **Delete-sync tombstone** | `Store::delete` writes `notes/deletions.json` (upstream's ledger format) so a PC hard-delete propagates to the phone instead of being resurrected. `collect()` skips the ledger. 1 test |
+| **Adaptive layout (rebuilt)** | phone <900 / tablet 900–1199 / desktop ≥1200; window floor 500×500; editor header buttons inline on desktop, ⋮ overflow below. Disjoint breakpoints (AdwWindow applies only one). Render-verified at 750/1000/1280 |
+| **Multi-select (fixed)** | Row checkbox is the source of truth (had no handler → "0 selected"); select-all/none in the bulk bar; bulk move/archive/delete work |
+| **Tags & search scope** | Tags span all-but-trash (archived included); search from Home is global (archived + trash) when a query is present. 2 tests |
+| **Folders exclusive** | A foldered note shows only in its folder + tags + global search, not in Home. Editor move button removed (use bulk select). "All notes" renamed **Home** |
+| **Trash view + restore** | Trash icons on every row, no pin/pin-sort; a **Restore** button clears `trashedAt`; trash button → "Delete permanently" |
+| **Empty-state guide** | "Welcome to Notes" StatusPage with a tool tour (editor bar + list bar), shown on first launch / no selection |
+| **`.deb` beta pipeline** | `cargo-deb` → `notes_0.0.1~beta.N-1_amd64.deb`; user installs and tests on their real desktop |
+| Builds clean, 97/97 tests pass | `cargo test` |
 
 ### Real-archive dry run (2026-07-20)
 
@@ -129,27 +137,31 @@ vault import**, **import organise choice** (as-is / all-tags / all-folders),
 
 ---
 
-## CHECKPOINT 2026-07-21 (resume here)
+## CHECKPOINT 2026-07-22 (resume here)
 
-State: all of round 9 done (server-config-once + reset button, trash default 30d,
-full rename to "Notes"/`notes` + data migration, editor-header consolidation so
-the toolbar wraps). 95 tests pass. `notes_0.1.0-1_amd64.deb` built and sent.
-First git commit made at this checkpoint.
+State: shipping `.deb` betas to the user (currently **beta5**,
+`notes_0.0.1~beta.5-1_amd64.deb`); they test on their real desktop each round.
+**97 tests pass.** All committed on `main`. See MEMORY "2026-07-22" for the full
+narrative of the beta rounds (adaptive layout rebuild, multi-select fix, tags/
+search scope, exclusive folders, Home rename, trash+restore, empty-state guide,
+delete-sync tombstone).
 
-**DONE this round (round 10):**
-1. ✅ Empty-state hints + Obsidian import verified via an isolated instance
-   (temp XDG dirs — real notes untouched). Markdown cheat sheet renders; fixture
-   import = 5 notes / 2 Greek folders / tag / checklist, idempotent. Tool kept:
-   `examples/import_check.rs`.
-2. ✅ **Delete-sync fixed.** Upstream propagates deletes via `notes/deletions.json`;
-   we weren't writing it → phone resurrected PC-deleted notes. `Store::delete` now
-   writes the tombstone (`record_deletion`). See MEMORY round 10.
+**Next milestone — cut v0.0.1:** once the user blesses a beta build, bump
+`version` to `0.0.1`, build the release `.deb`, write the README (feature cards +
+captioned screenshots + the problem statement: a Keep/Obsidian-compatible Linux
+notes app that *is* its own sync server, no Docker), and push the first release to
+`github.com/kalotrapezis/Notes` (AGPL-3.0). **Ask before pushing** (public
+publish). License already matches (repo AGPL-3.0 = Cargo.toml).
 
-**Still to do:**
-- Review `NotForGit Phone side of things/` screenshots for any UI/sync clues.
-- Consider pruning old `deletions.json` entries (upstream prunes by age; warns >1000).
-- Document the delete-vs-trash sync behaviour in README/TESTING for the user.
-- User to run the real interactive tests (test-list.md sections C/E/F/D).
+**Still to do / open:**
+- Folder-create refresh: user reported a new empty folder didn't appear until
+  selecting another note (they said "forget it for now"). `prompt_new_folder`
+  already calls `refresh_sidebar` — check whether the sidebar sources folders from
+  `store.folders()` (disk) so an empty dir shows immediately.
+- Review `NotForGit Phone side of things/` screenshots for UI/sync clues.
+- Prune old `deletions.json` entries eventually (upstream ages them; warns >1000).
+- Confirm-dialog when deleting pinned notes (user asked earlier; not yet built).
+- Images/attachments still not synced (Keep `keepAttachments`, Obsidian `![[...]]`).
 
 ---
 

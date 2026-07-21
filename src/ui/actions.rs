@@ -917,7 +917,6 @@ pub fn load_editor(state: &Shared, widgets: &Rc<Widgets>) {
             widgets.editor_stack.set_visible_child_name("editor");
             widgets.title_entry.set_text(&note.title);
             build_tags(state, widgets);
-            build_move_popover(state, widgets);
             // On a collapsed (tablet/phone) layout, opening a note brings the
             // editor pane forward; the back button returns to the list.
             widgets.inner_split.set_show_content(true);
@@ -1383,112 +1382,7 @@ pub fn update_undo_state(widgets: &Rc<Widgets>) {
 }
 
 
-/// Rebuilds the move-to-folder popover for the selected note: one row per
-/// existing folder, a "No folder" reset, and "New folder…". Clicking a row
-/// moves the note (Store::save relocates its files) and refreshes.
-pub fn build_move_popover(state: &Shared, widgets: &Rc<Widgets>) {
-    let container = &widgets.move_box;
-    while let Some(child) = container.first_child() {
-        container.remove(&child);
-    }
 
-    let (folders, current) = {
-        let s = state.borrow();
-        let current = s.selected_note().and_then(|n| n.folder_name.clone());
-        (s.store.folders().unwrap_or_default(), current)
-    };
-
-    let list = gtk::ListBox::builder().css_classes(vec!["menu"]).build();
-
-    let add = |label: &str, target: Option<String>, active: bool| {
-        let row = gtk::ListBoxRow::new();
-        let b = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        b.set_margin_start(6);
-        b.set_margin_end(6);
-        b.set_margin_top(4);
-        b.set_margin_bottom(4);
-        // A check marks the note's current folder.
-        let tick = gtk::Image::from_icon_name(if active { "object-select-symbolic" } else { "" });
-        tick.set_pixel_size(12);
-        b.append(&tick);
-        b.append(&gtk::Label::builder().label(label).xalign(0.0).hexpand(true).build());
-        row.set_child(Some(&b));
-        unsafe { row.set_data("folder-target", target.unwrap_or_default()) };
-        unsafe { row.set_data("is-new", String::new()) };
-        row
-    };
-
-    list.append(&add("No folder", None, current.is_none()));
-    for folder in &folders {
-        list.append(&add(folder, Some(folder.clone()), current.as_deref() == Some(folder)));
-    }
-    // "New folder…" row, tagged so the handler prompts instead of moving.
-    let new_row = gtk::ListBoxRow::new();
-    let nb = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    nb.set_margin_start(6); nb.set_margin_end(6); nb.set_margin_top(4); nb.set_margin_bottom(4);
-    nb.append(&gtk::Image::from_icon_name("folder-new-symbolic"));
-    nb.append(&gtk::Label::builder().label("New folder…").xalign(0.0).hexpand(true).build());
-    new_row.set_child(Some(&nb));
-    unsafe { new_row.set_data("is-new", "1".to_string()) };
-    list.append(&new_row);
-
-    {
-        let (state, widgets) = (state.clone(), widgets.clone());
-        list.connect_row_activated(move |_, row| {
-            // Close the popover regardless of outcome.
-            if let Some(pop) = row.ancestor(gtk::Popover::static_type()).and_downcast::<gtk::Popover>() {
-                pop.popdown();
-            }
-            let is_new = unsafe { row.data::<String>("is-new") }
-                .map(|p| unsafe { p.as_ref().clone() })
-                .unwrap_or_default();
-            if is_new == "1" {
-                prompt_new_folder(&state, &widgets);
-                return;
-            }
-            let target = unsafe { row.data::<String>("folder-target") }
-                .map(|p| unsafe { p.as_ref().clone() })
-                .unwrap_or_default();
-            let target = if target.is_empty() { None } else { Some(target) };
-            move_selected_to_folder(&state, &widgets, target);
-        });
-    }
-
-    container.append(&list);
-}
-
-/// Moves the selected note to `folder` (None = out of any folder) and refreshes.
-fn move_selected_to_folder(state: &Shared, widgets: &Rc<Widgets>, folder: Option<String>) {
-    let (moved, old_folder) = {
-        let mut s = state.borrow_mut();
-        let Some(note) = s.selected_note_mut() else { return };
-        if note.folder_name == folder {
-            return; // already there
-        }
-        let old = note.folder_name.clone();
-        note.folder_name = folder.clone();
-        note.touch();
-        let snapshot = note.clone();
-        (s.store.save(&snapshot).is_ok(), old)
-    };
-    if moved {
-        // If the note vacated a folder that's now empty, auto-remove it —
-        // "emptying a folder deletes it", as requested.
-        if let Some(old) = old_folder {
-            let _ = state.borrow().store.prune_folder_if_empty(&old);
-        }
-        // The note may now be outside the current folder view; reload so the
-        // sidebar counts and list both reflect the move.
-        state.borrow_mut().reload();
-        refresh_sidebar(state, widgets);
-        refresh_list(state, widgets);
-        let msg = match folder {
-            Some(f) => format!("Moved to \"{f}\""),
-            None => "Moved out of folder".to_string(),
-        };
-        toast(widgets, &msg);
-    }
-}
 
 /// What a sidebar 3-dot menu acts on.
 enum RowKind {

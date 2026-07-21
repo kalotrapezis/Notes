@@ -94,7 +94,15 @@ impl AppState {
             .iter()
             .filter(|n| match self.filter {
                 _ if global_search => true,
-                Filter::Notes => !n.is_trashed() && !n.is_archived(),
+                // "All notes" holds only loose (un-foldered) notes: moving a note
+                // into a folder takes it OUT of here, so the folder actually means
+                // something. Foldered notes still appear in their folder, under
+                // their tags, and in a global search.
+                Filter::Notes => {
+                    !n.is_trashed()
+                        && !n.is_archived()
+                        && n.folder_name.as_deref().unwrap_or("").is_empty()
+                }
                 Filter::Pinned => !n.is_trashed() && !n.is_archived() && n.is_pinned,
                 Filter::Archived => !n.is_trashed() && n.is_archived(),
                 Filter::Trash => n.is_trashed(),
@@ -264,7 +272,6 @@ pub struct Widgets {
     pub save_indicator: gtk::Label,
     pub color_box: gtk::Box,
     pub color_button: gtk::MenuButton,
-    pub move_box: gtk::Box,
     pub bulk_bar: gtk::Box,
     pub bulk_label: gtk::Label,
     pub bulk_archive: gtk::Button,
@@ -579,10 +586,37 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     editor_body.append(&tag_box);
     editor_body.append(&body_stack);
 
+    // A quick tour of the tools, shown whenever no note is open — most usefully
+    // on a first launch when the app is empty.
+    let guide = gtk::Label::builder()
+        .use_markup(true)
+        .wrap(true)
+        .xalign(0.0)
+        .justify(gtk::Justification::Left)
+        .css_classes(vec!["dim-label", "body-hint"])
+        .label(
+            "<b>Editor bar (top-right)</b>\n\
+             • <b>Saved</b> — your work is saved automatically\n\
+             • <b>Pin</b> — keep a note at the top of the list\n\
+             • <b>Colour</b> — mark the notes that matter\n\
+             • <b>Archive</b> — tuck a note away without deleting it\n\
+             • <b>Trash</b> — remove a note you no longer need\n\
+             \n\
+             <b>List bar (top-left)</b>\n\
+             • <b>+</b> — write a new note\n\
+             • <b>▾</b> next to it — new checklist, note, or folder\n\
+             • The title shows the section you're in\n\
+             • <b>☰</b> menu — syncing, import, backup and settings\n\
+             • <b>Select</b> (tick icon) — bulk edit: move, archive or delete many\n\
+             • <b>New folder</b> — group related notes together",
+        )
+        .build();
+    let guide_clamp = adw::Clamp::builder().maximum_size(560).child(&guide).margin_top(6).build();
+
     let empty = adw::StatusPage::builder()
-        .title("No note selected")
-        .description("Choose a note, or press + to write one.")
-        .css_classes(vec!["dim-label"])
+        .title("Welcome to Notes")
+        .description("Choose a note on the left, or press + to write your first one.")
+        .child(&guide_clamp)
         .build();
 
     let editor_stack = gtk::Stack::new();
@@ -624,17 +658,9 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         .tooltip_text("Colour")
         .popover(&color_popover(&color_box))
         .build();
-    // Move-to-folder. The list of folders is dynamic, so the popover content is
-    // rebuilt in actions::build_move_popover whenever the note or folders change.
-    let move_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(0)
-        .build();
-    let move_button = gtk::MenuButton::builder()
-        .icon_name("folder-symbolic")
-        .tooltip_text("Move to folder")
-        .popover(&gtk::Popover::builder().child(&move_box).build())
-        .build();
+    // Move-to-folder was removed from the editor: it duplicated the bulk-select
+    // move action, which does the same job. Moving a single note = tick it in
+    // select mode and use the folder button in the bulk bar.
     // "Conceal" rather than a box/archive glyph: Adwaita ships no archive icon,
     // and hiding-from-the-main-list is what archiving actually does here.
     let archive_button = gtk::ToggleButton::builder()
@@ -674,7 +700,6 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         .spacing(4)
         .build();
     overflow_box.append(&color_button);
-    overflow_box.append(&move_button);
     overflow_box.append(&archive_button);
     // Stable header position for the inline buttons; the box is moved in/out of
     // this rather than re-packed, so it never disturbs the pack order.
@@ -826,7 +851,6 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         save_indicator: save_indicator.clone(),
         color_box: color_box.clone(),
         color_button: color_button.clone(),
-        move_box: move_box.clone(),
         bulk_bar: bulk_bar.clone(),
         bulk_label: bulk_label.clone(),
         bulk_archive: bulk_archive.clone(),

@@ -464,7 +464,7 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
             .build(),
     );
     let list_page = adw::NavigationPage::builder()
-        .title("All notes")
+        .title("Home")
         .child(&list_box)
         .build();
 

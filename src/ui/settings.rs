@@ -198,7 +198,7 @@ fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
     let default_view_row = adw::ComboRow::builder()
         .title("Open on")
         .subtitle("Section shown when the app starts")
-        .model(&gtk::StringList::new(&["All notes", "Pinned", "Archived"]))
+        .model(&gtk::StringList::new(&["Home", "Pinned", "Archived"]))
         .selected(config.default_view_index() as u32)
         .build();
 

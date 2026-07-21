@@ -396,7 +396,7 @@ pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
     };
 
     for (icon, label, target) in [
-        ("view-list-symbolic", "All notes", SidebarTarget::Notes),
+        ("view-list-symbolic", "Home", SidebarTarget::Notes),
         ("view-pin-symbolic", "Pinned", SidebarTarget::Pinned),
         ("view-conceal-symbolic", "Archived", SidebarTarget::Archived),
         ("user-trash-symbolic", "Trash", SidebarTarget::Trash),
@@ -479,7 +479,7 @@ pub fn refresh_list(state: &Shared, widgets: &Rc<Widgets>) {
     {
         let s = state.borrow();
         let title = match s.filter {
-            Filter::Notes => "All notes".to_string(),
+            Filter::Notes => "Home".to_string(),
             Filter::Pinned => "Pinned".to_string(),
             Filter::Archived => "Archived".to_string(),
             Filter::Trash => "Trash".to_string(),

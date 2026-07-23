@@ -24,6 +24,33 @@ pub fn install_actions(app: &adw::Application, state: &Shared, widgets: &Rc<Widg
     }
     app.add_action(&open_folder);
 
+    // About: names the exact build, so "am I running the new version?" is
+    // answerable without guesswork.
+    {
+        let about = gio::SimpleAction::new("about", None);
+        let widgets = widgets.clone();
+        about.connect_activate(move |_, _| {
+            let dialog = adw::AboutDialog::builder()
+                .application_name("Notes")
+                .application_icon("dev.local.Notes")
+                .version(format!(
+                    "{} — built {}",
+                    env!("NOTES_BUILD_LABEL"),
+                    env!("NOTES_BUILD_STAMP")
+                ))
+                .comments(
+                    "A GTK4 notes app that is also the sync server for the \
+                     Simple Notes Sync Android app — same data format, no Docker.",
+                )
+                .license_type(gtk::License::Agpl30)
+                .website("https://github.com/kalotrapezis/Notes")
+                .issue_url("https://github.com/kalotrapezis/Notes/issues")
+                .build();
+            dialog.present(Some(&widgets.window));
+        });
+        app.add_action(&about);
+    }
+
     {
         let empty = gio::SimpleAction::new("empty-trash", None);
         let (state, widgets) = (state.clone(), widgets.clone());

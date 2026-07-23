@@ -3,13 +3,15 @@
 //! The Android app has folders but no first-class tags, so a tag-organised
 //! desktop library is invisible structure on the phone. This one-time,
 //! user-confirmed operation gives every tag a folder and moves each tagged
-//! note into the folder of its *primary* tag. Labels are left untouched in
+//! unfiled note into the folder of its *primary* tag. Labels are left untouched in
 //! the JSON, so nothing is lost and the operation can be reasoned about —
 //! or undone by hand — later.
 //!
 //! Rules (documented in PLAN.md):
 //! - The primary tag is the alphabetically first label (Unicode lowercase),
 //!   so the outcome is deterministic for multi-tag notes.
+//! - Notes already in any folder are left untouched. A folder chosen by the
+//!   user is authoritative; conversion only organises still-unfiled notes.
 //! - Affected notes are unarchived, so they actually show up inside their
 //!   folder in Simple Notes Sync.
 //! - Trashed notes are ignored.
@@ -73,9 +75,13 @@ pub fn plan(notes: &[Note], existing_folders: &[String]) -> ConversionPlan {
     let mut plan = ConversionPlan::default();
     let mut wanted_folders: Vec<String> = Vec::new();
 
-    for note in notes.iter().filter(|n| !n.is_trashed()) {
-        // Every tag in use gets a folder, not only primary ones — the point
-        // is to make the whole tag taxonomy visible on the phone.
+    for note in notes
+        .iter()
+        .filter(|n| !n.is_trashed() && n.folder_name.as_deref().is_none_or(str::is_empty))
+    {
+        // Every tag on an unfiled note gets a folder, not only primary ones.
+        // Tags on already-filed notes are deliberately ignored: their existing
+        // folder is a user decision, not unfinished conversion work.
         for label in note.labels.iter().flatten() {
             let name = folder_name_for_tag(label);
             if label.trim().is_empty() {
@@ -97,15 +103,12 @@ pub fn plan(notes: &[Note], existing_folders: &[String]) -> ConversionPlan {
             .flatten()
             .filter(|l| !l.trim().is_empty())
             .count();
-        let needs_move = note.folder_name.as_deref() != Some(folder.as_str());
         let needs_unarchive = note.is_archived();
-        if needs_move {
-            plan.moves.push((note.id.clone(), folder.clone()));
-        }
+        plan.moves.push((note.id.clone(), folder.clone()));
         if needs_unarchive {
             plan.unarchive.push(note.id.clone());
         }
-        if (needs_move || needs_unarchive) && tag_count > 1 {
+        if tag_count > 1 {
             plan.multi_tag += 1;
         }
     }
@@ -164,6 +167,20 @@ mod tests {
         done.folder_name = Some("Work".into());
         let p = plan(&[done], &["Work".to_string()]);
         assert!(p.is_empty(), "conversion must be idempotent: {p:?}");
+    }
+
+    #[test]
+    fn an_already_foldered_note_is_never_moved_again() {
+        let mut manually_filed = tagged("a", &["Work", "Home"]);
+        manually_filed.folder_name = Some("My choice".into());
+        manually_filed.archived_at = Some(now_millis());
+
+        let p = plan(&[manually_filed], &["My choice".to_string()]);
+
+        assert!(
+            p.is_empty(),
+            "an existing folder is authoritative, even when it differs from the first tag: {p:?}"
+        );
     }
 
     #[test]

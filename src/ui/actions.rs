@@ -5,6 +5,7 @@ use crate::model::Note;
 use crate::server;
 use adw::prelude::*;
 use gtk::glib;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -982,6 +983,7 @@ fn build_checklist_focus(state: &Shared, widgets: &Rc<Widgets>, focus_id: Option
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
+    let focus_target = Rc::new(RefCell::new(None::<gtk::TextView>));
 
     let Some(note) = state.borrow().selected_note().cloned() else {
         return;
@@ -995,6 +997,8 @@ fn build_checklist_focus(state: &Shared, widgets: &Rc<Widgets>, focus_id: Option
         let row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
+            .vexpand(false)
+            .valign(gtk::Align::Start)
             .build();
 
         let check = gtk::CheckButton::builder()
@@ -1006,6 +1010,13 @@ fn build_checklist_focus(state: &Shared, widgets: &Rc<Widgets>, focus_id: Option
         // with one checkbox.
         let entry = gtk::TextView::builder()
             .hexpand(true)
+            .vexpand(false)
+            .valign(gtk::Align::Start)
+            // A non-expanding TextView otherwise has a zero-height minimum in
+            // GTK and can be clipped completely during a rapid rebuild. This
+            // is only a floor: wrapped/multiline content may still request
+            // more height.
+            .height_request(32)
             .wrap_mode(gtk::WrapMode::WordChar)
             .top_margin(4)
             .bottom_margin(4)
@@ -1103,7 +1114,7 @@ fn build_checklist_focus(state: &Shared, widgets: &Rc<Widgets>, focus_id: Option
         row.append(&remove);
         container.append(&row);
         if focus_id == Some(item.id.as_str()) {
-            entry.grab_focus();
+            *focus_target.borrow_mut() = Some(entry);
         }
     };
 
@@ -1205,6 +1216,37 @@ fn build_checklist_focus(state: &Shared, widgets: &Rc<Widgets>, focus_id: Option
     footer.append(&add);
     footer.append(&sort_items);
     container.append(&footer);
+
+    // Rapid Enter presses rebuild this entire box while the enclosing
+    // ScrolledWindow is also adjusting to keep the new focused row visible.
+    // GTK can retain an intermediate height allocation until another event
+    // (wheel scrolling or opening the Sort popover) starts a later frame. An
+    // idle callback is still too early: it runs before the first allocation.
+    // Keep rows non-expanding above, then request two real frame allocations
+    // after the completed tree is mapped.
+    let entry_to_focus = focus_target.borrow_mut().take();
+    let container = container.clone();
+    let body_stack = widgets.body_stack.clone();
+    let frames = Cell::new(0u8);
+    widgets.window.add_tick_callback(move |window, _| {
+        if frames.get() == 0 {
+            if let Some(entry) = entry_to_focus.as_ref() {
+                entry.grab_focus();
+            }
+        }
+        container.queue_resize();
+        container.queue_allocate();
+        body_stack.queue_resize();
+        body_stack.queue_allocate();
+        window.queue_resize();
+        window.queue_allocate();
+        frames.set(frames.get() + 1);
+        if frames.get() >= 2 {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
 }
 
 /// Rebuilds the tag chips under the title for the selected note.

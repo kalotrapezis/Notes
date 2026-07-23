@@ -921,12 +921,12 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     // header intentionally contains actions only and should not render it.
     editor_header.set_show_title(false);
     editor_header.pack_start(&undo_button);
-    editor_header.pack_start(&preview_toggle);
     editor_header.pack_start(&redo_button);
     editor_header.pack_start(&restore_button);
     editor_header.pack_end(&delete_button);
     editor_header.pack_end(&overflow_button);
     editor_header.pack_end(&inline_slot);
+    editor_header.pack_end(&preview_toggle);
     editor_header.pack_end(&pin_button);
     editor_header.pack_end(&save_indicator);
 
@@ -1199,8 +1199,9 @@ fn server_menu() -> gtk::gio::Menu {
     menu.append(Some("Back up all notes…"), Some("app.export-backup"));
     menu.append(Some("Restore backup…"), Some("app.restore-backup"));
 
-    menu.append(Some("Server & Sync…"), Some("app.server-settings"));
+    menu.append(Some("Settings…"), Some("app.server-settings"));
     menu.append(Some("Open notes folder"), Some("app.open-folder"));
+    menu.append(Some("About Notes"), Some("app.about"));
     menu
 }
 

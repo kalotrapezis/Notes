@@ -1,5 +1,6 @@
 mod backup;
 mod config;
+mod convert;
 mod import_keep;
 mod import_md;
 mod model;
@@ -13,13 +14,25 @@ mod watcher;
 use adw::prelude::*;
 use gtk::gio;
 
-const APP_ID: &str = "dev.local.Notes";
+// Distribution packages can provide their registered application ID at build
+// time. Local/source and Debian builds retain the original ID.
+const APP_ID: &str = match option_env!("NOTES_APP_ID") {
+    Some(id) => id,
+    None => "dev.local.Notes",
+};
 
 fn main() -> gtk::glib::ExitCode {
     configure_input_method();
     let app = adw::Application::builder().application_id(APP_ID).build();
 
     app.connect_activate(|app| {
+        // A remote activation (second launch, or reopening while running in
+        // the background) must raise the existing window, not build a second
+        // UI over the same vault.
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
         install_icons();
         gtk::Window::set_default_icon_name(APP_ID);
         let (window, state, widgets) = ui::window::build(app);
@@ -30,6 +43,7 @@ fn main() -> gtk::glib::ExitCode {
         // Dropping the watcher stops the watch, so it has to outlive this
         // closure; the window owns it for the rest of the process.
         let watcher = ui::actions::start_watching(&state, &widgets);
+        ui::actions::start_network_watch(&state, &widgets);
         unsafe { window.set_data("notes-watcher", watcher) };
 
         window.present();
@@ -41,9 +55,9 @@ fn main() -> gtk::glib::ExitCode {
 fn install_accelerators(app: &adw::Application) {
     app.set_accels_for_action("app.new-note", &["<Primary>n"]);
     app.set_accels_for_action("app.new-checklist", &["<Primary><Shift>n"]);
-    // Notes autosave, so Ctrl+S is free to open Settings as requested. Keep the
-    // conventional Ctrl+, spelling too for users who expect it.
-    app.set_accels_for_action("app.server-settings", &["<Primary>s", "<Primary>comma"]);
+    // Ctrl+S now means strikethrough in the editor; Settings keeps the
+    // conventional Ctrl+comma.
+    app.set_accels_for_action("app.server-settings", &["<Primary>comma"]);
 }
 
 /// KDE/Wayland can route GTK's single-line entries through the native Wayland
@@ -118,15 +132,18 @@ fn install_icons() {
     };
     let theme = gtk::IconTheme::for_display(&display);
 
-    // Installed location first, then the source tree, so `cargo run` works
-    // without installing.
-    let ours: Vec<std::path::PathBuf> = [
+    // Installed locations first, then the source tree, so Debian, Flatpak and
+    // `cargo run` all use the same bundled icon set.
+    let mut candidates = vec![
         std::path::PathBuf::from("/usr/share/notes/icons"),
+        std::path::PathBuf::from("/app/share/notes/icons"),
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/icons"),
-    ]
-    .into_iter()
-    .filter(|p| p.is_dir())
-    .collect();
+    ];
+    if let Some(appdir) = std::env::var_os("APPDIR") {
+        candidates.push(std::path::PathBuf::from(appdir).join("usr/share/notes/icons"));
+    }
+
+    let ours: Vec<std::path::PathBuf> = candidates.into_iter().filter(|p| p.is_dir()).collect();
 
     if ours.is_empty() {
         return;

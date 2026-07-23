@@ -64,6 +64,35 @@ fn port_is_free(port: u16) -> bool {
     std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
 }
 
+/// Identifier of the network this machine is currently on — the active
+/// NetworkManager connection name (usually the Wi-Fi SSID), falling back to
+/// `iwgetid`. `None` when neither tool answers (offline, or neither
+/// installed). Used to key the per-network server profiles.
+pub fn current_network() -> Option<String> {
+    let from_nmcli = std::process::Command::new("nmcli")
+        .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.ends_with(":loopback"))
+                .filter_map(|l| l.rsplit_once(':').map(|(name, _)| name.to_string()))
+                .next()
+        });
+    from_nmcli
+        .or_else(|| {
+            std::process::Command::new("iwgetid")
+                .arg("-r")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

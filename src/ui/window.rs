@@ -178,7 +178,7 @@ impl AppState {
             } else {
                 b.is_pinned
                     .cmp(&a.is_pinned)
-                    .then(b.updated_at.cmp(&a.updated_at))
+                    .then(note_sort_cmp(&self.config, a, b))
             }
         });
         visible
@@ -280,6 +280,49 @@ impl AppState {
     }
 }
 
+/// Compares two notes according to the configured sort field and direction.
+///
+/// "Ascending" is the field's natural order: oldest-first for dates, A→Z for
+/// titles, text-before-checklist for type, palette order for colour. The
+/// direction flips only the chosen field; the tie-breakers are fixed
+/// (updated-descending, then id) so equal-key rows never jump between
+/// refreshes.
+pub fn note_sort_cmp(config: &Config, a: &Note, b: &Note) -> std::cmp::Ordering {
+    let primary = match config.sort_field.as_str() {
+        "created" => a.created_at.cmp(&b.created_at),
+        // Unicode-aware lowercase: titles are largely Greek. Untitled notes
+        // sort together at the front of the ascending order.
+        "title" => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+        "type" => a
+            .checklist_items
+            .is_some()
+            .cmp(&b.checklist_items.is_some()),
+        "color" => color_rank(a.color.as_deref()).cmp(&color_rank(b.color.as_deref())),
+        // "updated" and anything unrecognised (hand-edited config).
+        _ => a.updated_at.cmp(&b.updated_at),
+    };
+    let primary = if config.sort_ascending {
+        primary
+    } else {
+        primary.reverse()
+    };
+    primary
+        .then(b.updated_at.cmp(&a.updated_at))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Position of a colour in the palette; uncoloured notes rank first, unknown
+/// custom colours group together after the palette.
+fn color_rank(color: Option<&str>) -> usize {
+    match color {
+        None => 0,
+        Some(hex) => PALETTE
+            .iter()
+            .position(|(_, h)| h.is_some_and(|p| p.eq_ignore_ascii_case(hex)))
+            .unwrap_or(PALETTE.len()),
+    }
+}
+
 /// Case-insensitive substring match over title, body, checklist items and
 /// labels. Every whitespace-separated term must match somewhere, so typing
 /// more words narrows rather than widens.
@@ -323,7 +366,6 @@ pub struct Widgets {
     pub body_stack: gtk::Stack,
     pub body_placeholder: gtk::Label,
     pub checklist_box: gtk::Box,
-    pub folder_add: gtk::Button,
     pub list_menu: gtk::MenuButton,
     pub tag_box: gtk::Box,
     pub select_toggle: gtk::ToggleButton,
@@ -419,7 +461,8 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
          } \
          .format-bar button { min-width: 24px; padding: 2px 6px; } \
          .format-bar separator { margin: 4px 2px; } \
-         .body-hint { font-size: 0.95em; opacity: 0.55; line-height: 1.6; }",
+         .body-hint { font-size: 0.95em; opacity: 0.55; line-height: 1.6; } \
+         textview.inline-item, textview.inline-item text { background: transparent; }",
     );
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
@@ -454,21 +497,34 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     new_menu.append(Some("New folder…"), Some("app.new-folder"));
 
     let new_button = adw::SplitButton::builder()
-        .icon_name("document-new-symbolic")
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("document-new-symbolic")
+                .label("New")
+                .build(),
+        )
         .tooltip_text("New note (Ctrl+N)")
         .menu_model(&new_menu)
         .build();
 
-    let folder_add = gtk::Button::builder()
-        .icon_name("folder-new-symbolic")
-        .tooltip_text("New folder")
-        .css_classes(vec!["flat"])
-        .build();
-    folder_add.set_action_name(Some("app.new-folder"));
-
     let select_toggle = gtk::ToggleButton::builder()
         .icon_name("checkbox-checked-symbolic")
         .tooltip_text("Bulk edit (Ctrl+E or Ctrl+Shift+E while typing)")
+        .build();
+
+    // Sort field + direction; the popover content is built in connect_sort.
+    // Shares one row with the search bar — a dedicated row wasted two rows'
+    // worth of list space (user feedback), and the header is already full.
+    let sort_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(0)
+        .build();
+    let sort_button = gtk::MenuButton::builder()
+        .tooltip_text("Sort notes")
+        .css_classes(vec!["flat"])
+        .always_show_arrow(true)
+        .valign(gtk::Align::Center)
+        .popover(&color_popover(&sort_box))
         .build();
 
     let list_header = adw::HeaderBar::new();
@@ -486,7 +542,6 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         .build();
 
     list_header.pack_start(&new_button);
-    list_header.pack_end(&folder_add);
     list_header.pack_end(&select_toggle);
     list_header.pack_end(&list_menu);
 
@@ -497,6 +552,21 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     let bulk_move = gtk::Button::builder()
         .icon_name("folder-symbolic")
         .tooltip_text("Move to folder")
+        .build();
+    let bulk_pin = gtk::Button::builder()
+        .icon_name("view-pin-symbolic")
+        .tooltip_text("Pin / unpin selected")
+        .build();
+    // Same swatch popover pattern as the editor's colour button; the grid is
+    // populated in connect_bulk so the click handler can reach the state.
+    let bulk_color_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(0)
+        .build();
+    let bulk_color = gtk::MenuButton::builder()
+        .icon_name("color-select-symbolic")
+        .tooltip_text("Colour selected")
+        .popover(&color_popover(&bulk_color_box))
         .build();
     let bulk_archive = gtk::Button::builder()
         .icon_name("view-conceal-symbolic")
@@ -525,6 +595,8 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     bulk_bar.append(&bulk_select_all);
     bulk_bar.append(&bulk_label);
     bulk_bar.append(&bulk_move);
+    bulk_bar.append(&bulk_pin);
+    bulk_bar.append(&bulk_color);
     bulk_bar.append(&bulk_archive);
     bulk_bar.append(&bulk_delete);
 
@@ -538,8 +610,17 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         .build();
 
     let list_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let search_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(0)
+        .margin_end(6)
+        .build();
+    search.set_hexpand(true);
+    search_row.append(&search);
+    search_row.append(&sort_button);
+
     list_box.append(&list_header);
-    list_box.append(&search);
+    list_box.append(&search_row);
     list_box.append(&bulk_bar);
     list_box.append(
         &gtk::ScrolledWindow::builder()
@@ -642,8 +723,24 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     ));
     text_overlay.add_overlay(&body_placeholder);
 
+    // Live Preview projection of the markdown body (see ui::preview).
+    let rich_view = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .top_margin(6)
+        .bottom_margin(18)
+        .left_margin(18)
+        .right_margin(18)
+        .build();
+
     let body_stack = gtk::Stack::new();
     body_stack.add_named(&text_overlay, Some("text"));
+    body_stack.add_named(
+        &gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .child(&rich_view)
+            .build(),
+        Some("preview"),
+    );
     body_stack.add_named(
         &gtk::ScrolledWindow::builder()
             .vexpand(true)
@@ -697,7 +794,7 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
              • <b>▾</b> next to it — new checklist, note, or folder\n\
              • The title shows the section you're in\n\
              • <b>☰</b> menu — syncing, import, backup and settings\n\
-             • <b>Select</b> (tick icon) — bulk edit: move, archive or delete many\n\
+             • <b>Select</b> (tick icon) — bulk edit: move, pin, colour, archive or delete many\n\
              • <b>New folder</b> — group related notes together\n\
              \n\
              <b>Keyboard</b>\n\
@@ -814,6 +911,11 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         .popover(&overflow_popover)
         .build(); // default: visible (⋮ shown)
 
+    let preview_toggle = gtk::ToggleButton::builder()
+        .icon_name("text-x-generic-symbolic")
+        .tooltip_text("Live preview — markdown rendered, markers hidden (Ctrl+Shift+P)")
+        .build();
+
     let editor_header = adw::HeaderBar::new();
     // The navigation page needs a non-empty accessible title, but the editor
     // header intentionally contains actions only and should not render it.
@@ -824,6 +926,7 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
     editor_header.pack_end(&delete_button);
     editor_header.pack_end(&overflow_button);
     editor_header.pack_end(&inline_slot);
+    editor_header.pack_end(&preview_toggle);
     editor_header.pack_end(&pin_button);
     editor_header.pack_end(&save_indicator);
 
@@ -955,7 +1058,6 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         body_stack: body_stack.clone(),
         body_placeholder: body_placeholder.clone(),
         checklist_box: checklist_box.clone(),
-        folder_add: folder_add.clone(),
         list_menu: list_menu.clone(),
         tag_box: tag_box.clone(),
         select_toggle: select_toggle.clone(),
@@ -988,9 +1090,13 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         &select_toggle,
         &bulk_select_all,
         &bulk_move,
+        &bulk_pin,
+        &bulk_color_box,
         &bulk_archive,
         &bulk_delete,
     );
+    super::actions::connect_sort(&state, &widgets, &sort_box, &sort_button);
+    super::preview::install(&state, &widgets, &rich_view, &preview_toggle);
     super::actions::refresh_sidebar(&state, &widgets);
     // Bound to its own statement: an `if let` on `state.borrow()` keeps the
     // borrow alive through the body, and the `borrow_mut()` below panics.
@@ -1003,6 +1109,27 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
 
     if state.borrow().config.autostart_server {
         super::actions::set_server_running(&state, &widgets, true);
+    }
+
+    // "Keep running in background": while the server runs, closing the window
+    // hides it instead of quitting, so the phone keeps syncing. GTK keeps the
+    // process alive as long as the (hidden) window exists; relaunching the app
+    // activates this instance and presents the window again (see main.rs).
+    {
+        let state = state.clone();
+        window.connect_close_request(move |window| {
+            let keep_alive = {
+                let s = state.borrow();
+                s.config.run_in_background
+                    && s.server.as_ref().is_some_and(|h| h.is_running())
+            };
+            if keep_alive {
+                window.set_visible(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
     }
 
     (window, state, widgets)
@@ -1072,8 +1199,9 @@ fn server_menu() -> gtk::gio::Menu {
     menu.append(Some("Back up all notes…"), Some("app.export-backup"));
     menu.append(Some("Restore backup…"), Some("app.restore-backup"));
 
-    menu.append(Some("Server & Sync…"), Some("app.server-settings"));
+    menu.append(Some("Settings…"), Some("app.server-settings"));
     menu.append(Some("Open notes folder"), Some("app.open-folder"));
+    menu.append(Some("About Notes"), Some("app.about"));
     menu
 }
 
@@ -1691,6 +1819,55 @@ mod bulk_tests {
         assert!(!archived.contains(&"b".to_string()));
     }
 
+    /// Bulk pin uses toggle semantics: a mixed selection pins everything;
+    /// only a fully-pinned selection unpins. This is the decision rule the
+    /// bulk-pin button computes before calling `for_each_checked`.
+    #[test]
+    fn bulk_pin_pins_mixed_selection_then_unpins_uniform_one() {
+        let mut state = state_with(vec![note("a"), note("b")]);
+        state.notes[0].is_pinned = true;
+        let ids: Vec<String> = state.notes.iter().map(|n| n.id.clone()).collect();
+        state.checked = ids.iter().cloned().collect();
+
+        // Mixed (one pinned, one not) → pin all.
+        let pin = state
+            .notes
+            .iter()
+            .any(|n| state.checked.contains(&n.id) && !n.is_pinned);
+        assert!(pin);
+        state.for_each_checked(|n| n.is_pinned = pin);
+        assert!(state.store.load_all().unwrap().iter().all(|n| n.is_pinned));
+
+        // Uniformly pinned → unpin all.
+        let pin = state
+            .notes
+            .iter()
+            .any(|n| state.checked.contains(&n.id) && !n.is_pinned);
+        assert!(!pin);
+        state.for_each_checked(|n| n.is_pinned = pin);
+        assert!(state.store.load_all().unwrap().iter().all(|n| !n.is_pinned));
+    }
+
+    #[test]
+    fn bulk_color_persists_on_checked_only() {
+        let mut state = state_with(vec![note("a"), note("b")]);
+        let a = state.notes[0].id.clone();
+        state.checked.insert(a.clone());
+
+        let hex = Some("#f28b82".to_string());
+        let n = state.for_each_checked(|note| note.color = hex.clone());
+        assert_eq!(n, 1);
+
+        let reloaded = state.store.load_all().unwrap();
+        let colored = reloaded.iter().find(|n| n.id == a).unwrap();
+        assert_eq!(colored.color.as_deref(), Some("#f28b82"));
+        // The unchecked note is untouched (and was never even written).
+        assert!(state
+            .notes
+            .iter()
+            .any(|n| n.id != a && n.color.is_none()));
+    }
+
     #[test]
     fn move_note_relocates_and_leaves_no_duplicate() {
         let store =
@@ -1709,6 +1886,115 @@ mod bulk_tests {
         let all = store.load_all().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].folder_name, None);
+    }
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+
+    fn cfg(field: &str, ascending: bool) -> Config {
+        Config {
+            sort_field: field.into(),
+            sort_ascending: ascending,
+            ..Config::default()
+        }
+    }
+    fn note(t: &str) -> Note {
+        Note {
+            title: t.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_sort_is_updated_descending() {
+        let mut a = note("old");
+        a.updated_at = 100;
+        let mut b = note("new");
+        b.updated_at = 200;
+        let c = cfg("updated", false);
+        assert_eq!(note_sort_cmp(&c, &b, &a), std::cmp::Ordering::Less);
+        // Flipping the direction flips the pair.
+        let c = cfg("updated", true);
+        assert_eq!(note_sort_cmp(&c, &a, &b), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn title_sort_is_case_insensitive_and_unicode_aware() {
+        let a = note("αλφα");
+        let b = note("Βήτα");
+        let c = cfg("title", true);
+        assert_eq!(note_sort_cmp(&c, &a, &b), std::cmp::Ordering::Less);
+        let c = cfg("title", false);
+        assert_eq!(note_sort_cmp(&c, &b, &a), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn type_sort_puts_text_before_checklists_when_ascending() {
+        let text = note("t");
+        let mut list = note("l");
+        list.checklist_items = Some(vec![]);
+        let c = cfg("type", true);
+        assert_eq!(note_sort_cmp(&c, &text, &list), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn color_sort_follows_palette_order_with_uncolored_first() {
+        let plain = note("plain");
+        let mut red = note("red");
+        red.color = Some("#F28B82".into());
+        let mut unknown = note("custom");
+        unknown.color = Some("#123456".into());
+        let c = cfg("color", true);
+        assert_eq!(note_sort_cmp(&c, &plain, &red), std::cmp::Ordering::Less);
+        assert_eq!(note_sort_cmp(&c, &red, &unknown), std::cmp::Ordering::Less);
+    }
+
+    /// Equal primary keys must not make rows jump between refreshes: the
+    /// tie-breaker is fixed (updated desc, then id) regardless of direction.
+    #[test]
+    fn ties_break_deterministically() {
+        let mut a = note("same");
+        a.updated_at = 500;
+        let mut b = note("same");
+        b.updated_at = 700;
+        for asc in [true, false] {
+            let c = cfg("title", asc);
+            assert_eq!(
+                note_sort_cmp(&c, &b, &a),
+                std::cmp::Ordering::Less,
+                "newer-updated wins the tie in both directions"
+            );
+        }
+    }
+
+    /// Pinned notes stay above unpinned ones whatever the sort says.
+    #[test]
+    fn pinned_notes_stay_on_top_of_any_sort() {
+        let dir = std::env::temp_dir().join(format!("sn-sort-{}", crate::model::new_uuid()));
+        let mut pinned = note("ωμέγα");
+        pinned.is_pinned = true;
+        let alpha = note("αλφα");
+        let state = AppState {
+            store: Store::new(dir).unwrap(),
+            config: cfg("title", true),
+            notes: vec![alpha, pinned],
+            selected: None,
+            filter: Filter::Notes,
+            folder: None,
+            tag: None,
+            query: String::new(),
+            server: None,
+            loading: false,
+            rebuilding: false,
+            list_refresh_pending: false,
+            selecting: false,
+            checked: std::collections::BTreeSet::new(),
+        };
+        let visible = state.visible_notes();
+        assert_eq!(visible[0].title, "ωμέγα");
+        assert_eq!(visible[1].title, "αλφα");
     }
 }
 
@@ -1910,22 +2196,22 @@ fn build_format_toolbar(buffer: &gtk::TextBuffer, view: &sourceview5::View) -> g
     }
     use Act::*;
     let items: &[(&str, &str, Act)] = &[
-        ("format-text-bold-symbolic", "Bold", Wrap("**", "**")),
-        ("format-text-italic-symbolic", "Italic", Wrap("_", "_")),
+        ("format-text-bold-symbolic", "Bold (Ctrl+B)", Wrap("**", "**")),
+        ("format-text-italic-symbolic", "Italic (Ctrl+I)", Wrap("_", "_")),
         (
             "format-text-underline-symbolic",
-            "Underline",
+            "Underline (Ctrl+U)",
             Wrap("<u>", "</u>"),
         ),
         (
             "format-text-strikethrough-symbolic",
-            "Strikethrough",
+            "Strikethrough (Ctrl+S)",
             Wrap("~~", "~~"),
         ),
         ("", "", Sep),
-        ("heading-1", "Heading 1", Line("# ")),
-        ("heading-2", "Heading 2", Line("## ")),
-        ("heading-3", "Heading 3", Line("### ")),
+        ("heading-1", "Heading 1 (Ctrl+1)", Line("# ")),
+        ("heading-2", "Heading 2 (Ctrl+2)", Line("## ")),
+        ("heading-3", "Heading 3 (Ctrl+3)", Line("### ")),
         ("", "", Sep),
         ("case-title", "Title Case", Case(title_case)),
         ("case-upper", "UPPERCASE", Case(|s| s.to_uppercase())),
@@ -1935,8 +2221,39 @@ fn build_format_toolbar(buffer: &gtk::TextBuffer, view: &sourceview5::View) -> g
         ("view-list-ordered-symbolic", "Numbered list", Line("1. ")),
         ("image-x-generic-symbolic", "Image", Insert("![alt](url)")),
         ("", "", Sep),
-        ("insert-link-symbolic", "Link", Wrap("[", "](url)")),
+        ("insert-link-symbolic", "Link (Ctrl+K)", Wrap("[", "](url)")),
     ];
+
+    // Formatting shortcuts, scoped to the body view so they can't fire from
+    // the title, search or checklist entries. Capture phase beats the
+    // TextView's own handling. Ctrl+S is free for strikethrough because the
+    // editor autosaves — there is nothing to "save".
+    {
+        let buffer = buffer.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            if !modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                || modifiers.contains(gtk::gdk::ModifierType::ALT_MASK)
+            {
+                return glib::Propagation::Proceed;
+            }
+            let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            match key.to_unicode().map(|c| c.to_ascii_lowercase()) {
+                Some('b') if !shift => md_wrap(&buffer, "**", "**"),
+                Some('i') if !shift => md_wrap(&buffer, "_", "_"),
+                Some('u') if !shift => md_wrap(&buffer, "<u>", "</u>"),
+                Some('s') if !shift => md_wrap(&buffer, "~~", "~~"),
+                Some('k') if !shift => md_wrap(&buffer, "[", "](url)"),
+                Some('1') => md_line_prefix(&buffer, "# "),
+                Some('2') => md_line_prefix(&buffer, "## "),
+                Some('3') => md_line_prefix(&buffer, "### "),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        view.add_controller(keys);
+    }
 
     for (icon, tip, act) in items {
         if matches!(act, Sep) {

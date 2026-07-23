@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.local.Notes</id>
+  <name>Notes</name>
+  <summary>A native notes app with an integrated WebDAV sync server</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <developer id="io.github.kalotrapezis">
+    <name>kalotrapezis</name>
+  </developer>
+  <description>
+    <p>
+      Notes is a GTK desktop application for writing and organising Markdown
+      notes in folders and tags.
+    </p>
+    <p>
+      Its integrated WebDAV server syncs compatible mobile clients without a
+      separate server. It also supports Keep and Obsidian imports, backup and
+      restore, coloured cards, search, and bulk editing.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.local.Notes.desktop</launchable>
+  <url type="homepage">https://github.com/kalotrapezis/Notes</url>
+  <url type="bugtracker">https://github.com/kalotrapezis/Notes/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/kalotrapezis/Notes/main/docs/screenshots/v0.0.2-live-preview.png</image>
+      <caption>Edit rendered Markdown with Live Preview</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/kalotrapezis/Notes/main/docs/screenshots/v0.0.2-network-profiles.png</image>
+      <caption>Keep the sync server running and switch settings by network</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/kalotrapezis/Notes/main/docs/screenshots/v0.0.2-checklists.png</image>
+      <caption>Edit and sort checklists without leaving the note</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/kalotrapezis/Notes/main/docs/screenshots/v0.0.2-converter-dry-run.png</image>
+      <caption>Review tag-to-folder changes before the automatic backup and conversion</caption>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.0.2" date="2026-07-23">
+      <description>
+        <ul>
+          <li>Editable Live Preview for Markdown with hidden syntax markers</li>
+          <li>Automatic, Server and Storage settings pages</li>
+          <li>Per-network sync-server profiles and background keep-alive</li>
+          <li>Safe tag-to-folder conversion with dry run and backup</li>
+          <li>Flexible note and checklist sorting</li>
+          <li>Rapid checklist-entry and layout fixes</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.0.1" date="2026-07-22">
+      <description>
+        <p>First public release.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

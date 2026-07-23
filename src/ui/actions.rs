@@ -5,6 +5,7 @@ use crate::model::Note;
 use crate::server;
 use adw::prelude::*;
 use gtk::glib;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ enum KeyboardAction {
     Colour,
     Search,
     Escape,
+    NewChecklistItem,
 }
 
 /// Map shortcuts independently of GTK widgets so the conflict rules are easy
@@ -29,6 +31,12 @@ fn keyboard_action(
     let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
     let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
     if modifiers.contains(gtk::gdk::ModifierType::ALT_MASK) {
+        // Ctrl+Alt+N works even while typing in an item entry — that's the
+        // point of it. The handler ignores it unless a checklist note is open,
+        // so it can't damage a text note or an unrelated entry.
+        if ctrl && key.to_unicode().map(|c| c.to_ascii_lowercase()) == Some('n') {
+            return Some(KeyboardAction::NewChecklistItem);
+        }
         return None;
     }
     if key == gtk::gdk::Key::Delete {
@@ -93,6 +101,25 @@ mod keyboard_shortcut_tests {
         assert_eq!(
             keyboard_action(Key::C, ctrl_shift, true),
             Some(KeyboardAction::Colour)
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_n_fires_everywhere_but_other_alt_combos_stay_dead() {
+        let ctrl_alt = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
+        // Works both while typing (the common case: you're in an item entry)
+        // and from the list.
+        for focused in [true, false] {
+            assert_eq!(
+                keyboard_action(Key::n, ctrl_alt, focused),
+                Some(KeyboardAction::NewChecklistItem)
+            );
+        }
+        // Alt still suppresses everything else.
+        assert_eq!(keyboard_action(Key::a, ctrl_alt, false), None);
+        assert_eq!(
+            keyboard_action(Key::n, ModifierType::ALT_MASK, false),
+            None
         );
     }
 
@@ -183,6 +210,18 @@ pub fn connect(
                 }
                 KeyboardAction::Search => {
                     widgets.search.grab_focus();
+                }
+                KeyboardAction::NewChecklistItem => {
+                    // Only meaningful with a checklist note open; never converts
+                    // a text note into a checklist.
+                    let is_checklist = state
+                        .borrow()
+                        .selected_note()
+                        .is_some_and(|n| n.checklist_items.is_some());
+                    if !is_checklist {
+                        return glib::Propagation::Proceed;
+                    }
+                    add_checklist_item(&state, &widgets);
                 }
                 KeyboardAction::Escape => {
                     if widgets.select_toggle.is_active() {
@@ -901,7 +940,11 @@ fn commit(state: &Shared, widgets: &Rc<Widgets>, mutate: impl FnOnce(&mut crate:
     } else {
         mark_saved(widgets);
     }
-    refresh_list(state, widgets);
+    // Deferred, never synchronous: commit runs from TextBuffer::changed
+    // handlers (checklist items, colour, tags), and rebuilding list rows
+    // during the input method's key dispatch corrupts rows and can drop the
+    // selection — which then silently swallows every following commit.
+    schedule_list_refresh(state, widgets);
 }
 
 /// Rebuilds the checklist body for the selected note.
@@ -909,10 +952,38 @@ fn commit(state: &Shared, widgets: &Rc<Widgets>, mutate: impl FnOnce(&mut crate:
 /// Checked items sink below a "N completed" divider, matching the mobile
 /// layout — the useful items stay at the top of the list.
 pub fn build_checklist(state: &Shared, widgets: &Rc<Widgets>) {
+    build_checklist_focus(state, widgets, None);
+}
+
+/// Appends a fresh empty item to the open checklist note and focuses its
+/// entry. Shared by the "Add item" button and Ctrl+Alt+N.
+pub fn add_checklist_item(state: &Shared, widgets: &Rc<Widgets>) {
+    let new_id = crate::model::new_uuid();
+    {
+        let new_id = new_id.clone();
+        commit(state, widgets, move |note| {
+            let items = note.checklist_items.get_or_insert_with(Vec::new);
+            let order = items.iter().map(|i| i.order).max().unwrap_or(-1) + 1;
+            items.push(crate::model::ChecklistItem {
+                id: new_id.clone(),
+                text: String::new(),
+                is_checked: false,
+                order,
+                original_order: order,
+                created_at: crate::model::now_millis(),
+                indentation_level: 0,
+            });
+        });
+    }
+    build_checklist_focus(state, widgets, Some(&new_id));
+}
+
+fn build_checklist_focus(state: &Shared, widgets: &Rc<Widgets>, focus_id: Option<&str>) {
     let container = &widgets.checklist_box;
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
+    let focus_target = Rc::new(RefCell::new(None::<gtk::TextView>));
 
     let Some(note) = state.borrow().selected_note().cloned() else {
         return;
@@ -926,16 +997,63 @@ pub fn build_checklist(state: &Shared, widgets: &Rc<Widgets>) {
         let row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
+            .vexpand(false)
+            .valign(gtk::Align::Start)
             .build();
 
-        let check = gtk::CheckButton::builder().active(item.is_checked).build();
-        let entry = gtk::Entry::builder()
-            .text(&item.text)
-            .hexpand(true)
-            .has_frame(false)
+        let check = gtk::CheckButton::builder()
+            .active(item.is_checked)
+            .valign(gtk::Align::Start)
             .build();
+        // A TextView, not an Entry: one item may hold several lines (Enter
+        // inserts a newline) and must wrap visibly while staying one item
+        // with one checkbox.
+        let entry = gtk::TextView::builder()
+            .hexpand(true)
+            .vexpand(false)
+            .valign(gtk::Align::Start)
+            // A non-expanding TextView otherwise has a zero-height minimum in
+            // GTK and can be clipped completely during a rapid rebuild. This
+            // is only a floor: wrapped/multiline content may still request
+            // more height.
+            .height_request(32)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .top_margin(4)
+            .bottom_margin(4)
+            .build();
+        entry.buffer().set_text(&item.text);
+        entry.add_css_class("inline-item");
         if item.is_checked {
             entry.add_css_class("dim-label");
+        }
+        // Enter = new item (the fast way to write a list); Ctrl+Enter = newline
+        // inside this item. Capture phase, so the TextView's own Return
+        // handling never sees the key.
+        {
+            let (state, widgets) = (state.clone(), widgets.clone());
+            let entry_weak = entry.downgrade();
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            keys.connect_key_pressed(move |_, key, _, modifiers| {
+                if key != gtk::gdk::Key::Return && key != gtk::gdk::Key::KP_Enter {
+                    return glib::Propagation::Proceed;
+                }
+                if modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                    if let Some(entry) = entry_weak.upgrade() {
+                        entry.buffer().insert_at_cursor("\n");
+                    }
+                } else {
+                    // Defer: adding an item rebuilds the checklist, and tearing
+                    // down the TextView that is still dispatching this very key
+                    // event corrupts the rows intermittently.
+                    let (state, widgets) = (state.clone(), widgets.clone());
+                    glib::idle_add_local_once(move || {
+                        add_checklist_item(&state, &widgets);
+                    });
+                }
+                glib::Propagation::Stop
+            });
+            entry.add_controller(keys);
         }
         let remove = gtk::Button::builder()
             .icon_name("window-close-symbolic")
@@ -965,15 +1083,15 @@ pub fn build_checklist(state: &Shared, widgets: &Rc<Widgets>) {
         }
         {
             let (state, widgets, id) = (state.clone(), widgets.clone(), id.clone());
-            entry.connect_changed(move |e| {
+            entry.buffer().connect_changed(move |b| {
                 if state.borrow().loading {
                     return;
                 }
-                let text = e.text().to_string();
+                let text = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
                 commit(&state, &widgets, |note| {
                     if let Some(items) = note.checklist_items.as_mut() {
                         if let Some(i) = items.iter_mut().find(|i| i.id == id) {
-                            i.text = text;
+                            i.text = text.clone();
                         }
                     }
                 });
@@ -995,6 +1113,9 @@ pub fn build_checklist(state: &Shared, widgets: &Rc<Widgets>) {
         row.append(&entry);
         row.append(&remove);
         container.append(&row);
+        if focus_id == Some(item.id.as_str()) {
+            *focus_target.borrow_mut() = Some(entry);
+        }
     };
 
     for item in &open {
@@ -1029,28 +1150,103 @@ pub fn build_checklist(state: &Shared, widgets: &Rc<Widgets>) {
         .build();
     {
         let (state, widgets) = (state.clone(), widgets.clone());
-        add.connect_clicked(move |_| {
-            commit(&state, &widgets, |note| {
-                let items = note.checklist_items.get_or_insert_with(Vec::new);
-                let order = items.iter().map(|i| i.order).max().unwrap_or(-1) + 1;
-                items.push(crate::model::ChecklistItem {
-                    id: crate::model::new_uuid(),
-                    text: String::new(),
-                    is_checked: false,
-                    order,
-                    original_order: order,
-                    created_at: crate::model::now_millis(),
-                    indentation_level: 0,
-                });
-            });
-            build_checklist(&state, &widgets);
-            // Focus the new row so you can just start typing.
-            if let Some(last) = widgets.checklist_box.last_child() {
-                let _ = last;
-            }
-        });
+        add.connect_clicked(move |_| add_checklist_item(&state, &widgets));
     }
-    container.append(&add);
+
+    // One-time item re-sort, mirroring Android's checklist sort menu: picking
+    // an option rewrites order/originalOrder to the new positions (the result
+    // is the new manual baseline) and remembers it in checklistSortOption.
+    const SORT_OPTIONS: &[(&str, &str)] = &[
+        ("UNCHECKED_FIRST", "Unchecked first"),
+        ("CHECKED_FIRST", "Checked first"),
+        ("ALPHABETICAL_ASC", "A → Z"),
+        ("ALPHABETICAL_DESC", "Z → A"),
+        ("CREATION_DATE", "Oldest first"),
+        ("CREATION_DATE_DESC", "Newest first"),
+    ];
+    let sort_menu_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    for (option, label) in SORT_OPTIONS {
+        let pick = gtk::Button::builder()
+            .label(*label)
+            .css_classes(vec!["flat"])
+            .build();
+        let (state, widgets) = (state.clone(), widgets.clone());
+        pick.connect_clicked(move |btn| {
+            commit(&state, &widgets, |note| {
+                if let Some(items) = note.checklist_items.as_mut() {
+                    crate::model::sort_checklist(items, option);
+                }
+                note.checklist_sort_option = Some(option.to_string());
+            });
+            if let Some(pop) = btn
+                .ancestor(gtk::Popover::static_type())
+                .and_downcast::<gtk::Popover>()
+            {
+                pop.popdown();
+            }
+            build_checklist(&state, &widgets);
+        });
+        sort_menu_box.append(&pick);
+    }
+    let sort_items = gtk::MenuButton::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("view-sort-descending-symbolic")
+                .label("Sort items")
+                .build(),
+        )
+        .css_classes(vec!["flat"])
+        .halign(gtk::Align::End)
+        .hexpand(true)
+        .margin_top(8)
+        .popover(&gtk::Popover::builder().child(&sort_menu_box).build())
+        .build();
+
+    let footer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    footer.append(&add);
+    footer.append(&sort_items);
+    container.append(&footer);
+
+    // Rapid Enter presses rebuild this entire box while the enclosing
+    // ScrolledWindow is also adjusting to keep the new focused row visible.
+    // GTK can retain an intermediate height allocation until another event
+    // (wheel scrolling or opening the Sort popover) starts a later frame. An
+    // idle callback is still too early: it runs before the first allocation.
+    // Keep rows non-expanding above, then request two real frame allocations
+    // after the completed tree is mapped.
+    let entry_to_focus = focus_target.borrow_mut().take();
+    let container = container.clone();
+    let body_stack = widgets.body_stack.clone();
+    let frames = Cell::new(0u8);
+    widgets.window.add_tick_callback(move |window, _| {
+        if frames.get() == 0 {
+            if let Some(entry) = entry_to_focus.as_ref() {
+                entry.grab_focus();
+            }
+        }
+        container.queue_resize();
+        container.queue_allocate();
+        body_stack.queue_resize();
+        body_stack.queue_allocate();
+        window.queue_resize();
+        window.queue_allocate();
+        frames.set(frames.get() + 1);
+        if frames.get() >= 2 {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
 }
 
 /// Rebuilds the tag chips under the title for the selected note.
@@ -1514,6 +1710,61 @@ pub fn prompt_new_folder(state: &Shared, widgets: &Rc<Widgets>) {
     dialog.present(Some(&parent));
 }
 
+/// Applies `profile` to the running config: saves, restarts the server if it
+/// was running, and toasts. Shared by the pill buttons and the auto-switcher.
+pub fn apply_server_profile(
+    state: &Shared,
+    widgets: &Rc<Widgets>,
+    profile: &crate::config::ServerProfile,
+) {
+    let (changed, was_running) = {
+        let mut s = state.borrow_mut();
+        let changed = s.config.apply_profile(profile);
+        if changed {
+            let _ = s.config.save();
+        }
+        let running = s.server.as_ref().is_some_and(|h| h.is_running());
+        (changed, running)
+    };
+    if changed && was_running {
+        set_server_running(state, widgets, false);
+        set_server_running(state, widgets, true);
+    }
+    if changed {
+        toast(widgets, &format!("Server profile: {}", profile.name));
+    }
+}
+
+/// Watches the active network (poll, 20s) and applies the profile saved for
+/// it whenever the network changes — so a laptop moving home ↔ work ↔ hotspot
+/// picks the right server settings by itself.
+pub fn start_network_watch(state: &Shared, widgets: &Rc<Widgets>) {
+    let last = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    // One immediate check (covers "network changed while the app was off"),
+    // then the slow poll.
+    let tick = {
+        let (state, widgets, last) = (state.clone(), widgets.clone(), last.clone());
+        move || {
+            let Some(network) = crate::naming::current_network() else {
+                return;
+            };
+            if *last.borrow() == network {
+                return;
+            }
+            *last.borrow_mut() = network.clone();
+            let profile = state.borrow().config.profile_for_network(&network).cloned();
+            if let Some(profile) = profile {
+                apply_server_profile(&state, &widgets, &profile);
+            }
+        }
+    };
+    tick();
+    glib::timeout_add_seconds_local(20, move || {
+        tick();
+        glib::ControlFlow::Continue
+    });
+}
+
 /// Reflects the checked count into the bulk bar label.
 pub fn update_bulk_bar(state: &Shared, widgets: &Rc<Widgets>) {
     let n = state.borrow().checked.len();
@@ -1527,6 +1778,8 @@ pub fn connect_bulk(
     select_toggle: &gtk::ToggleButton,
     select_all: &gtk::CheckButton,
     bulk_move: &gtk::Button,
+    bulk_pin: &gtk::Button,
+    bulk_color_box: &gtk::Box,
     bulk_archive: &gtk::Button,
     bulk_delete: &gtk::Button,
 ) {
@@ -1639,6 +1892,156 @@ pub fn connect_bulk(
         let (state, widgets) = (state.clone(), widgets.clone());
         bulk_move.connect_clicked(move |_| prompt_move_to_folder(&state, &widgets));
     }
+
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        bulk_pin.connect_clicked(move |_| {
+            // Toggle semantics: if anything checked is unpinned, pin everything;
+            // only when the whole selection is already pinned does it unpin.
+            let pin = {
+                let s = state.borrow();
+                s.notes
+                    .iter()
+                    .any(|n| s.checked.contains(&n.id) && !n.is_pinned)
+            };
+            let n = state.borrow_mut().for_each_checked(|note| {
+                note.is_pinned = pin;
+            });
+            finish_bulk(&state, &widgets);
+            toast(
+                &widgets,
+                &format!("{} {n}", if pin { "Pinned" } else { "Unpinned" }),
+            );
+        });
+    }
+
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        fill_swatch_grid(bulk_color_box, move |hex| {
+            let n = state.borrow_mut().for_each_checked(|note| {
+                note.color = hex.clone();
+            });
+            // A colour may be entering the list for the first time; the rows
+            // can't paint it without a matching CSS rule.
+            install_color_css(&state);
+            finish_bulk(&state, &widgets);
+            toast(&widgets, &format!("Coloured {n}"));
+        });
+    }
+}
+
+/// Fills the sort popover: one radio per field, then an ascending/descending
+/// pair. Choices persist to config immediately and re-sort the list in place.
+pub fn connect_sort(
+    state: &Shared,
+    widgets: &Rc<Widgets>,
+    container: &gtk::Box,
+    button: &gtk::MenuButton,
+) {
+    const FIELDS: &[(&str, &str)] = &[
+        ("updated", "Updated"),
+        ("created", "Created"),
+        ("title", "Title (A–Z)"),
+        ("type", "Type"),
+        ("color", "Colour"),
+    ];
+
+    let inner = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(10)
+        .margin_end(10)
+        .build();
+
+    let apply = {
+        let (state, widgets, button) = (state.clone(), widgets.clone(), button.clone());
+        move |field: Option<&str>, ascending: Option<bool>| {
+            {
+                let mut s = state.borrow_mut();
+                if let Some(f) = field {
+                    s.config.sort_field = f.to_string();
+                }
+                if let Some(a) = ascending {
+                    s.config.sort_ascending = a;
+                }
+                if let Err(e) = s.config.save() {
+                    eprintln!("failed to save config: {e}");
+                }
+                button.set_label(&sort_button_label(&s.config));
+            }
+            refresh_list(&state, &widgets);
+        }
+    };
+    let apply = Rc::new(apply);
+
+    let current_field = state.borrow().config.sort_field.clone();
+    let mut field_group: Option<gtk::CheckButton> = None;
+    for (key, label) in FIELDS {
+        let radio = gtk::CheckButton::builder()
+            .label(*label)
+            .active(current_field == *key)
+            .build();
+        if let Some(g) = &field_group {
+            radio.set_group(Some(g));
+        } else {
+            field_group = Some(radio.clone());
+        }
+        let apply = apply.clone();
+        radio.connect_toggled(move |btn| {
+            if btn.is_active() {
+                apply(Some(key), None);
+            }
+        });
+        inner.append(&radio);
+    }
+
+    inner.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+    let ascending = state.borrow().config.sort_ascending;
+    let desc = gtk::CheckButton::builder()
+        .label("Descending")
+        .active(!ascending)
+        .build();
+    let asc = gtk::CheckButton::builder()
+        .label("Ascending")
+        .active(ascending)
+        .group(&desc)
+        .build();
+    {
+        let apply = apply.clone();
+        asc.connect_toggled(move |btn| {
+            if btn.is_active() {
+                apply(None, Some(true));
+            }
+        });
+    }
+    {
+        let apply = apply.clone();
+        desc.connect_toggled(move |btn| {
+            if btn.is_active() {
+                apply(None, Some(false));
+            }
+        });
+    }
+    inner.append(&desc);
+    inner.append(&asc);
+
+    button.set_label(&sort_button_label(&state.borrow().config));
+    container.append(&inner);
+}
+
+/// "Updated ↓"-style caption for the sort button.
+fn sort_button_label(config: &crate::config::Config) -> String {
+    let field = match config.sort_field.as_str() {
+        "created" => "Created",
+        "title" => "Title",
+        "type" => "Type",
+        "color" => "Colour",
+        _ => "Updated",
+    };
+    format!("{field} {}", if config.sort_ascending { "↑" } else { "↓" })
 }
 
 /// Applies bulk changes: reload, leave select-mode, refresh everything.
@@ -1766,7 +2169,16 @@ pub fn prompt_move_to_folder(state: &Shared, widgets: &Rc<Widgets>) {
 /// Fills the colour popover with one button per palette entry. Clicking sets
 /// the selected note's colour and closes the popover.
 pub fn build_color_swatches(state: &Shared, widgets: &Rc<Widgets>) {
-    let container = &widgets.color_box;
+    let (state, widgets) = (state.clone(), widgets.clone());
+    let container = widgets.color_box.clone();
+    fill_swatch_grid(&container, move |hex| {
+        set_note_color(&state, &widgets, hex);
+    });
+}
+
+/// Empties `container` and fills it with the palette grid. Clicking a swatch
+/// calls `on_pick` with the chosen hex (None = default) and closes the popover.
+fn fill_swatch_grid(container: &gtk::Box, on_pick: impl Fn(Option<String>) + 'static) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
@@ -1780,6 +2192,7 @@ pub fn build_color_swatches(state: &Shared, widgets: &Rc<Widgets>) {
         .margin_end(6)
         .build();
 
+    let on_pick = Rc::new(on_pick);
     for (i, (name, hex)) in super::window::PALETTE.iter().enumerate() {
         let swatch = gtk::Button::builder()
             .tooltip_text(*name)
@@ -1804,9 +2217,9 @@ pub fn build_color_swatches(state: &Shared, widgets: &Rc<Widgets>) {
 
         let target = hex.map(|h| h.to_string());
         {
-            let (state, widgets) = (state.clone(), widgets.clone());
+            let on_pick = on_pick.clone();
             swatch.connect_clicked(move |btn| {
-                set_note_color(&state, &widgets, target.clone());
+                on_pick(target.clone());
                 if let Some(pop) = btn
                     .ancestor(gtk::Popover::static_type())
                     .and_downcast::<gtk::Popover>()

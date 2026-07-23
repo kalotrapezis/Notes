@@ -1,4 +1,4 @@
-//! "Server & Sync" preferences dialog and the app-level actions behind the
+//! Settings dialog and the app-level actions behind the
 //! main menu.
 
 use super::window::{server_hint, Shared, Widgets};
@@ -23,6 +23,33 @@ pub fn install_actions(app: &adw::Application, state: &Shared, widgets: &Rc<Widg
         });
     }
     app.add_action(&open_folder);
+
+    // About: names the exact build, so "am I running the new version?" is
+    // answerable without guesswork.
+    {
+        let about = gio::SimpleAction::new("about", None);
+        let widgets = widgets.clone();
+        about.connect_activate(move |_, _| {
+            let dialog = adw::AboutDialog::builder()
+                .application_name("Notes")
+                .application_icon("dev.local.Notes")
+                .version(format!(
+                    "{} — built {}",
+                    env!("NOTES_BUILD_LABEL"),
+                    env!("NOTES_BUILD_STAMP")
+                ))
+                .comments(
+                    "A GTK4 notes app that is also the sync server for the \
+                     Simple Notes Sync Android app — same data format, no Docker.",
+                )
+                .license_type(gtk::License::Agpl30)
+                .website("https://github.com/kalotrapezis/Notes")
+                .issue_url("https://github.com/kalotrapezis/Notes/issues")
+                .build();
+            dialog.present(Some(&widgets.window));
+        });
+        app.add_action(&about);
+    }
 
     {
         let empty = gio::SimpleAction::new("empty-trash", None);
@@ -76,12 +103,10 @@ pub fn install_actions(app: &adw::Application, state: &Shared, widgets: &Rc<Widg
 fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
     let config = state.borrow().config.clone();
 
-    let dialog = adw::PreferencesDialog::builder()
-        .title("Server & Sync")
-        .build();
+    let dialog = adw::PreferencesDialog::builder().title("Settings").build();
 
     let page = adw::PreferencesPage::builder()
-        .title("Advanced")
+        .title("Server")
         .icon_name("emblem-system-symbolic")
         .build();
 
@@ -119,6 +144,22 @@ fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
         .active(config.autostart_server)
         .build();
 
+    // No tray icon: the window simply hides on close while the server runs,
+    // and relaunching Notes (or activating it again) raises it.
+    let background_row = adw::SwitchRow::builder()
+        .title("Keep running in background")
+        .subtitle("Closing the window keeps the sync server alive; open Notes again to return")
+        .active(config.run_in_background)
+        .build();
+    {
+        let state = state.clone();
+        background_row.connect_active_notify(move |row| {
+            let mut s = state.borrow_mut();
+            s.config.run_in_background = row.is_active();
+            let _ = s.config.save();
+        });
+    }
+
     // Deliberately forget the generated credentials. The Automatic tab reuses
     // them forever once set, so this is the only way to make it mint a fresh
     // name / password / port next time — the "delete it" half of "only Advanced
@@ -140,6 +181,7 @@ fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
     server_group.add(&user_row);
     server_group.add(&pass_row);
     server_group.add(&autostart_row);
+    server_group.add(&background_row);
     server_group.add(&reset_row);
 
     {
@@ -168,6 +210,183 @@ fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
             port_row.set_value(8080.0);
             super::window::toast(&widgets, "Server credentials reset");
         });
+    }
+
+    // --- per-network server profiles ---
+    // Pill buttons: one per saved profile ("Home", "Work", "On road"…), plus a
+    // "+" pill that saves the current server setup under the current network.
+    // The network watcher re-applies a matching profile when the network
+    // changes (see actions::start_network_watch).
+    let profiles_group = adw::PreferencesGroup::builder()
+        .title("Network profiles")
+        .description(
+            "Save this server setup for the network you're on. When the active \
+             network changes, its saved profile is applied automatically. \
+             Right-click a profile to delete it.",
+        )
+        .build();
+    let pills = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .margin_top(6)
+        .build();
+    profiles_group.add(&pills);
+
+    {
+        type RebuildFn = std::cell::RefCell<Box<dyn Fn()>>;
+        let rebuild: Rc<RebuildFn> = Rc::new(std::cell::RefCell::new(Box::new(|| {})));
+        let rebuild_handle = rebuild.clone();
+        let (state, widgets) = (state.clone(), widgets.clone());
+        let pills = pills.clone();
+        let (bind_row, port_row, user_row, pass_row) = (
+            bind_row.clone(),
+            port_row.clone(),
+            user_row.clone(),
+            pass_row.clone(),
+        );
+        *rebuild.borrow_mut() = Box::new(move || {
+            while let Some(child) = pills.first_child() {
+                pills.remove(&child);
+            }
+            let profiles = state.borrow().config.server_profiles.clone();
+            for profile in &profiles {
+                let pill = gtk::Button::builder()
+                    .label(&profile.name)
+                    .css_classes(vec!["pill"])
+                    .tooltip_text(format!("Network: {}", profile.network))
+                    .build();
+                // Left-click applies the profile and reflects it in the rows.
+                {
+                    let (state, widgets, profile) =
+                        (state.clone(), widgets.clone(), profile.clone());
+                    let (bind_row, port_row, user_row, pass_row) = (
+                        bind_row.clone(),
+                        port_row.clone(),
+                        user_row.clone(),
+                        pass_row.clone(),
+                    );
+                    pill.connect_clicked(move |_| {
+                        super::actions::apply_server_profile(&state, &widgets, &profile);
+                        bind_row.set_selected(u32::from(profile.bind == "0.0.0.0"));
+                        port_row.set_value(f64::from(profile.port));
+                        user_row.set_text(&profile.username);
+                        pass_row.set_text(&profile.password);
+                    });
+                }
+                // Right-click deletes (with confirmation).
+                {
+                    let (state, widgets) = (state.clone(), widgets.clone());
+                    let name = profile.name.clone();
+                    let rebuild = rebuild_handle.clone();
+                    let gesture = gtk::GestureClick::builder()
+                        .button(gtk::gdk::BUTTON_SECONDARY)
+                        .build();
+                    gesture.connect_released(move |_, _, _, _| {
+                        let confirm = adw::AlertDialog::builder()
+                            .heading(format!("Delete profile “{name}”?"))
+                            .body("Only the saved profile is removed; the current server settings stay as they are.")
+                            .build();
+                        confirm.add_response("cancel", "Cancel");
+                        confirm.add_response("delete", "Delete");
+                        confirm
+                            .set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+                        confirm.set_close_response("cancel");
+                        let (state, name, rebuild) =
+                            (state.clone(), name.clone(), rebuild.clone());
+                        confirm.connect_response(None, move |_, r| {
+                            if r != "delete" {
+                                return;
+                            }
+                            {
+                                let mut s = state.borrow_mut();
+                                s.config.server_profiles.retain(|p| p.name != name);
+                                let _ = s.config.save();
+                            }
+                            (rebuild.borrow())();
+                        });
+                        confirm.present(Some(&widgets.window));
+                    });
+                    pill.add_controller(gesture);
+                }
+                pills.append(&pill);
+            }
+
+            // The "+" pill: name the current setup and remember the network.
+            let add = gtk::Button::builder()
+                .icon_name("list-add-symbolic")
+                .css_classes(vec!["pill"])
+                .tooltip_text("Save the current server settings as a profile for this network")
+                .build();
+            {
+                let (state, widgets) = (state.clone(), widgets.clone());
+                let rebuild = rebuild_handle.clone();
+                add.connect_clicked(move |_| {
+                    let network = crate::naming::current_network().unwrap_or_default();
+                    let dialog = adw::AlertDialog::builder()
+                        .heading("Save server profile")
+                        .body(if network.is_empty() {
+                            "No network detected — the profile can still be applied manually."
+                                .to_string()
+                        } else {
+                            format!("Current network: {network}")
+                        })
+                        .build();
+                    let name_entry = adw::EntryRow::builder().title("Profile name").build();
+                    // Suggest something useful: first unsaved of the classic trio.
+                    let taken: Vec<String> = state
+                        .borrow()
+                        .config
+                        .server_profiles
+                        .iter()
+                        .map(|p| p.name.clone())
+                        .collect();
+                    let suggestion = ["Home", "Work", "On road"]
+                        .iter()
+                        .find(|n| !taken.contains(&n.to_string()))
+                        .unwrap_or(&"New place");
+                    name_entry.set_text(suggestion);
+                    let group = adw::PreferencesGroup::new();
+                    group.add(&name_entry);
+                    dialog.set_extra_child(Some(&group));
+                    dialog.add_response("cancel", "Cancel");
+                    dialog.add_response("save", "Save");
+                    dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+                    dialog.set_default_response(Some("save"));
+                    dialog.set_close_response("cancel");
+                    let (state, widgets, rebuild, network) = (
+                        state.clone(),
+                        widgets.clone(),
+                        rebuild.clone(),
+                        network.clone(),
+                    );
+                    let entry = name_entry.clone();
+                    dialog.connect_response(None, move |_, r| {
+                        if r != "save" {
+                            return;
+                        }
+                        let name = entry.text().trim().to_string();
+                        if name.is_empty() {
+                            return;
+                        }
+                        {
+                            let mut s = state.borrow_mut();
+                            let profile = s.config.profile_from_current(&name, &network);
+                            // Same name = overwrite; same network moves to the
+                            // new profile (one profile per network).
+                            s.config
+                                .server_profiles
+                                .retain(|p| p.name != name && (network.is_empty() || p.network != network));
+                            s.config.server_profiles.push(profile);
+                            let _ = s.config.save();
+                        }
+                        (rebuild.borrow())();
+                    });
+                    dialog.present(Some(&widgets.window));
+                });
+            }
+            pills.append(&add);
+        });
+        (rebuild.borrow())();
     }
 
     // Commit the credential fields to config the moment they change, not only
@@ -253,9 +472,39 @@ fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
     storage_group.add(&mirror_row);
     storage_group.add(&retention_row);
 
+    // --- library group (one-time reorganisations) ---
+    let library_group = adw::PreferencesGroup::builder()
+        .title("Library")
+        .description("One-time reorganisations of the whole collection.")
+        .build();
+    let convert_row = adw::ActionRow::builder()
+        .title("Convert tags to folders")
+        .subtitle(
+            "Creates folders from tags and moves each unfiled tagged note into its \
+             first tag's folder. Notes already in a folder stay there; tags are kept.",
+        )
+        .build();
+    let convert_btn = gtk::Button::builder()
+        .label("Convert…")
+        .valign(gtk::Align::Center)
+        .build();
+    convert_row.add_suffix(&convert_btn);
+    library_group.add(&convert_row);
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        convert_btn.connect_clicked(move |_| run_tag_conversion(&state, &widgets));
+    }
+
+    let storage_page = adw::PreferencesPage::builder()
+        .title("Storage")
+        .icon_name("folder-symbolic")
+        .build();
+
     page.add(&server_group);
+    page.add(&profiles_group);
     page.add(&status_group);
-    page.add(&storage_group);
+    storage_page.add(&storage_group);
+    storage_page.add(&library_group);
     // Build both pages before adding either one, so Automatic can keep the
     // Advanced fields in sync when it generates credentials. Automatic is
     // still added first and remains the default page.
@@ -263,6 +512,7 @@ fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
         state, widgets, &bind_row, &port_row, &user_row, &pass_row,
     ));
     dialog.add(&page);
+    dialog.add(&storage_page);
 
     // Settings apply on close. Changing bind/port/credentials restarts a
     // running server so the new values actually take effect.
@@ -315,6 +565,117 @@ fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
     }
 
     dialog.present(Some(&widgets.window));
+}
+
+/// Plans the tags→folders conversion, shows the dry-run summary, and applies
+/// it only after confirmation — with an automatic backup zip written first.
+fn run_tag_conversion(state: &Shared, widgets: &Rc<Widgets>) {
+    let plan = {
+        let s = state.borrow();
+        let folders = s.store.folders().unwrap_or_default();
+        crate::convert::plan(&s.notes, &folders)
+    };
+    if plan.is_empty() {
+        super::window::toast(widgets, "Nothing to convert — everything is already organised");
+        return;
+    }
+
+    let mut body = format!(
+        "• {} folder(s) to create\n• {} note(s) to move\n• {} archived note(s) to restore",
+        plan.create_folders.len(),
+        plan.moves.len(),
+        plan.unarchive.len(),
+    );
+    if plan.multi_tag > 0 {
+        body.push_str(&format!(
+            "\n• {} note(s) have several tags — the alphabetically first one becomes the folder; every tag is kept",
+            plan.multi_tag
+        ));
+    }
+    body.push_str("\n\nA backup zip of the whole library is saved next to the notes folder first.");
+
+    let dialog = adw::AlertDialog::builder()
+        .heading("Convert tags to folders?")
+        .body(body)
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("convert", "Back up and convert");
+    dialog.set_response_appearance("convert", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response("cancel");
+
+    let (state, widgets) = (state.clone(), widgets.clone());
+    let parent = widgets.window.clone();
+    dialog.connect_response(None, move |_, response| {
+        if response != "convert" {
+            return;
+        }
+        // Re-plan at apply time: notes may have changed since the dialog opened.
+        let plan = {
+            let s = state.borrow();
+            let folders = s.store.folders().unwrap_or_default();
+            crate::convert::plan(&s.notes, &folders)
+        };
+
+        let data_dir = state.borrow().config.data_dir.clone();
+        let today = &crate::model::iso8601(crate::model::now_millis())[..10];
+        let backup_dest = data_dir
+            .parent()
+            .unwrap_or(&data_dir)
+            .join(format!("notes-pre-conversion-{today}.zip"));
+        if let Err(e) = crate::backup::export(&data_dir, &backup_dest) {
+            super::window::toast(&widgets, &format!("Backup failed, nothing changed: {e}"));
+            return;
+        }
+
+        let (moved, restored) = {
+            let mut s = state.borrow_mut();
+            for folder in &plan.create_folders {
+                if let Err(e) = s.store.create_folder(folder) {
+                    eprintln!("could not create folder {folder}: {e}");
+                }
+            }
+            let mut restored = 0;
+            for id in &plan.unarchive {
+                let snapshot = s.notes.iter_mut().find_map(|n| {
+                    (&n.id == id).then(|| {
+                        n.archived_at = None;
+                        n.touch();
+                        n.clone()
+                    })
+                });
+                if let Some(n) = snapshot {
+                    if s.store.save(&n).is_ok() {
+                        restored += 1;
+                    }
+                }
+            }
+            let mut moved = 0;
+            for (id, folder) in &plan.moves {
+                let note = s.notes.iter().find(|n| &n.id == id).cloned();
+                if let Some(n) = note {
+                    if s.store.move_note(&n, Some(folder.clone())).is_ok() {
+                        moved += 1;
+                    }
+                }
+            }
+            s.reload();
+            s.selected = None;
+            (moved, restored)
+        };
+        super::actions::refresh_sidebar(&state, &widgets);
+        super::actions::refresh_list(&state, &widgets);
+        super::actions::load_editor(&state, &widgets);
+        super::window::toast(
+            &widgets,
+            &format!(
+                "Converted: {} folders, moved {moved}, restored {restored}. Backup: {}",
+                plan.create_folders.len(),
+                backup_dest.display()
+            ),
+        );
+    });
+    dialog.present(Some(&parent));
 }
 
 /// Prompts for a destination and writes a whole-vault `.zip` backup there.

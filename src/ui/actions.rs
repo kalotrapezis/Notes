@@ -4,9 +4,161 @@ use super::window::{note_row, server_hint, toast, Filter, Shared, Widgets};
 use crate::model::Note;
 use crate::server;
 use adw::prelude::*;
-use gtk::gdk;
 use gtk::glib;
 use std::rc::Rc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyboardAction {
+    Delete,
+    Archive,
+    BulkEdit,
+    Colour,
+    Search,
+    Escape,
+    NewChecklistItem,
+}
+
+/// Map shortcuts independently of GTK widgets so the conflict rules are easy
+/// to test. Ctrl+A/Ctrl+E and Delete retain normal editing behaviour in text
+/// fields; their Ctrl+Shift alternatives are deliberately global.
+fn keyboard_action(
+    key: gtk::gdk::Key,
+    modifiers: gtk::gdk::ModifierType,
+    text_focused: bool,
+) -> Option<KeyboardAction> {
+    let ctrl = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+    let shift = modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+    if modifiers.contains(gtk::gdk::ModifierType::ALT_MASK) {
+        // Ctrl+Alt+N works even while typing in an item entry — that's the
+        // point of it. The handler ignores it unless a checklist note is open,
+        // so it can't damage a text note or an unrelated entry.
+        if ctrl && key.to_unicode().map(|c| c.to_ascii_lowercase()) == Some('n') {
+            return Some(KeyboardAction::NewChecklistItem);
+        }
+        return None;
+    }
+    if key == gtk::gdk::Key::Delete {
+        return (!text_focused).then_some(KeyboardAction::Delete);
+    }
+    if key == gtk::gdk::Key::Escape {
+        return Some(KeyboardAction::Escape);
+    }
+
+    let letter = key.to_unicode().map(|c| c.to_ascii_lowercase());
+    match (ctrl, shift, letter) {
+        (true, true, Some('c')) => Some(KeyboardAction::Colour),
+        (true, true, Some('a')) => Some(KeyboardAction::Archive),
+        (true, true, Some('e')) => Some(KeyboardAction::BulkEdit),
+        (true, false, Some('a')) if !text_focused => Some(KeyboardAction::Archive),
+        (true, false, Some('e')) if !text_focused => Some(KeyboardAction::BulkEdit),
+        (true, false, Some('f')) => Some(KeyboardAction::Search),
+        _ => None,
+    }
+}
+
+fn text_widget_has_focus(window: &adw::ApplicationWindow) -> bool {
+    let mut current = gtk::prelude::RootExt::focus(window);
+    while let Some(widget) = current {
+        // SearchEntry and SourceView are subclasses of Entry and TextView.
+        if widget.is::<gtk::Entry>() || widget.is::<gtk::TextView>() {
+            return true;
+        }
+        current = widget.parent();
+    }
+    false
+}
+
+#[cfg(test)]
+mod keyboard_shortcut_tests {
+    use super::{keyboard_action, KeyboardAction};
+    use gtk::gdk::{Key, ModifierType};
+
+    #[test]
+    fn editing_keeps_select_all_and_delete_for_text() {
+        assert_eq!(
+            keyboard_action(Key::a, ModifierType::CONTROL_MASK, true),
+            None
+        );
+        assert_eq!(
+            keyboard_action(Key::Delete, ModifierType::empty(), true),
+            None
+        );
+    }
+
+    #[test]
+    fn shifted_alternatives_work_even_while_editing() {
+        let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+        assert_eq!(
+            keyboard_action(Key::A, ctrl_shift, true),
+            Some(KeyboardAction::Archive)
+        );
+        assert_eq!(
+            keyboard_action(Key::E, ctrl_shift, true),
+            Some(KeyboardAction::BulkEdit)
+        );
+        assert_eq!(
+            keyboard_action(Key::C, ctrl_shift, true),
+            Some(KeyboardAction::Colour)
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_n_fires_everywhere_but_other_alt_combos_stay_dead() {
+        let ctrl_alt = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
+        // Works both while typing (the common case: you're in an item entry)
+        // and from the list.
+        for focused in [true, false] {
+            assert_eq!(
+                keyboard_action(Key::n, ctrl_alt, focused),
+                Some(KeyboardAction::NewChecklistItem)
+            );
+        }
+        // Alt still suppresses everything else.
+        assert_eq!(keyboard_action(Key::a, ctrl_alt, false), None);
+        assert_eq!(
+            keyboard_action(Key::n, ModifierType::ALT_MASK, false),
+            None
+        );
+    }
+
+    #[test]
+    fn list_context_enables_the_requested_shortcuts() {
+        assert_eq!(
+            keyboard_action(Key::a, ModifierType::CONTROL_MASK, false),
+            Some(KeyboardAction::Archive)
+        );
+        assert_eq!(
+            keyboard_action(Key::e, ModifierType::CONTROL_MASK, false),
+            Some(KeyboardAction::BulkEdit)
+        );
+        assert_eq!(
+            keyboard_action(Key::Delete, ModifierType::empty(), false),
+            Some(KeyboardAction::Delete)
+        );
+    }
+}
+
+/// Refreshing the entire list synchronously from `Entry::changed` or
+/// `TextBuffer::changed` tears down and recreates GTK rows during the input
+/// method's own key handling. Besides being expensive, that can disrupt
+/// dead-key/compose sequences such as Greek tonos on Wayland. Coalesce rapid
+/// edits and rebuild only after the input callback has returned.
+fn schedule_list_refresh(state: &Shared, widgets: &Rc<Widgets>) {
+    {
+        let mut s = state.borrow_mut();
+        if s.list_refresh_pending {
+            return;
+        }
+        s.list_refresh_pending = true;
+    }
+
+    let (state, widgets) = (state.clone(), widgets.clone());
+    glib::timeout_add_local_once(Duration::from_millis(120), move || {
+        state.borrow_mut().list_refresh_pending = false;
+        refresh_list(&state, &widgets);
+    });
+}
 
 pub fn connect(
     state: &Shared,
@@ -16,6 +168,75 @@ pub fn connect(
 ) {
     let pin_button = &widgets.pin_button;
     let archive_button = &widgets.archive_button;
+    // --- keyboard shortcuts ------------------------------------------------
+    {
+        let (state, widgets, delete_button) =
+            (state.clone(), widgets.clone(), delete_button.clone());
+        let window = widgets.window.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let Some(action) =
+                keyboard_action(key, modifiers, text_widget_has_focus(&widgets.window))
+            else {
+                return glib::Propagation::Proceed;
+            };
+            match action {
+                KeyboardAction::Delete => {
+                    if state.borrow().selected.is_none() {
+                        return glib::Propagation::Proceed;
+                    }
+                    delete_button.emit_clicked();
+                }
+                KeyboardAction::Archive => {
+                    if state.borrow().selected.is_none() || !widgets.archive_button.is_sensitive() {
+                        return glib::Propagation::Proceed;
+                    }
+                    widgets
+                        .archive_button
+                        .set_active(!widgets.archive_button.is_active());
+                }
+                KeyboardAction::BulkEdit => {
+                    widgets
+                        .select_toggle
+                        .set_active(!widgets.select_toggle.is_active());
+                }
+                KeyboardAction::Colour => {
+                    if state.borrow().selected.is_none() {
+                        return glib::Propagation::Proceed;
+                    }
+                    widgets.color_button.popup();
+                }
+                KeyboardAction::Search => {
+                    widgets.search.grab_focus();
+                }
+                KeyboardAction::NewChecklistItem => {
+                    // Only meaningful with a checklist note open; never converts
+                    // a text note into a checklist.
+                    let is_checklist = state
+                        .borrow()
+                        .selected_note()
+                        .is_some_and(|n| n.checklist_items.is_some());
+                    if !is_checklist {
+                        return glib::Propagation::Proceed;
+                    }
+                    add_checklist_item(&state, &widgets);
+                }
+                KeyboardAction::Escape => {
+                    if widgets.select_toggle.is_active() {
+                        widgets.select_toggle.set_active(false);
+                    } else if !widgets.search.text().is_empty() {
+                        widgets.search.set_text("");
+                        widgets.search.grab_focus();
+                    } else {
+                        return glib::Propagation::Proceed;
+                    }
+                }
+            }
+            glib::Propagation::Stop
+        });
+        window.add_controller(keys);
+    }
     // --- sidebar selection ---
     {
         let (state, widgets) = (state.clone(), widgets.clone());
@@ -24,15 +245,20 @@ pub fn connect(
             if state.borrow().rebuilding {
                 return;
             }
-            let Some(raw) = (unsafe { row.data::<String>("target") }
-                .map(|p| unsafe { p.as_ref().clone() }))
+            let Some(raw) =
+                unsafe { row.data::<String>("target") }.map(|p| unsafe { p.as_ref().clone() })
             else {
                 return;
             };
-            state
-                .borrow_mut()
-                .apply_target(&super::window::SidebarTarget::decode(&raw));
+            let selection_cleared = {
+                let mut s = state.borrow_mut();
+                s.apply_target(&super::window::SidebarTarget::decode(&raw));
+                s.clear_selection_if_hidden()
+            };
             refresh_list(&state, &widgets);
+            if selection_cleared {
+                load_editor(&state, &widgets);
+            }
             // On a collapsed layout, picking a section brings the list forward.
             widgets.outer_split.set_show_content(true);
         });
@@ -62,7 +288,9 @@ pub fn connect(
                 }
                 return;
             }
-            let id = row.and_then(|r| unsafe { r.data::<String>("note-id") }.map(|p| unsafe { p.as_ref().clone() }));
+            let id = row.and_then(|r| {
+                unsafe { r.data::<String>("note-id") }.map(|p| unsafe { p.as_ref().clone() })
+            });
             state.borrow_mut().selected = id;
             load_editor(&state, &widgets);
         });
@@ -84,20 +312,26 @@ pub fn connect(
                 return;
             }
             let text = entry.text().to_string();
-            {
+            let saved = {
                 let mut s = state.borrow_mut();
-                let Some(note) = s.selected_note_mut() else { return };
+                let Some(note) = s.selected_note_mut() else {
+                    return;
+                };
                 if note.title == text {
                     return;
                 }
                 note.title = text;
                 note.touch();
                 let note = note.clone();
-                if let Err(e) = s.store.save(&note) {
-                    eprintln!("failed to save note: {e}");
-                }
+                s.store.save(&note)
+            };
+            if let Err(e) = saved {
+                eprintln!("failed to save note title: {e}");
+                mark_save_failed(&widgets);
+                return;
             }
-            refresh_list(&state, &widgets);
+            mark_saved(&widgets);
+            schedule_list_refresh(&state, &widgets);
         });
     }
 
@@ -111,23 +345,28 @@ pub fn connect(
             let text = buffer
                 .text(&buffer.start_iter(), &buffer.end_iter(), false)
                 .to_string();
-            {
+            let saved = {
                 let mut s = state.borrow_mut();
-                let Some(note) = s.selected_note_mut() else { return };
+                let Some(note) = s.selected_note_mut() else {
+                    return;
+                };
                 if note.content == text {
                     return;
                 }
                 note.content = text;
                 note.touch();
                 let note = note.clone();
-                if let Err(e) = s.store.save(&note) {
-                    eprintln!("failed to save note: {e}");
-                }
+                s.store.save(&note)
+            };
+            if let Err(e) = saved {
+                eprintln!("failed to save note body: {e}");
+                mark_save_failed(&widgets);
+                return;
             }
             let has_text = buffer.char_count() > 0;
             widgets.body_placeholder.set_visible(!has_text);
             mark_saved(&widgets);
-            refresh_list(&state, &widgets);
+            schedule_list_refresh(&state, &widgets);
         });
     }
 
@@ -136,11 +375,15 @@ pub fn connect(
     // `changed`, which sees the pre-commit state and greys the button forever.
     {
         let undo = widgets.undo_button.clone();
-        widgets.buffer.connect_can_undo_notify(move |b| undo.set_sensitive(b.can_undo()));
+        widgets
+            .buffer
+            .connect_can_undo_notify(move |b| undo.set_sensitive(b.can_undo()));
     }
     {
         let redo = widgets.redo_button.clone();
-        widgets.buffer.connect_can_redo_notify(move |b| redo.set_sensitive(b.can_redo()));
+        widgets
+            .buffer
+            .connect_can_redo_notify(move |b| redo.set_sensitive(b.can_redo()));
     }
 
     // --- pin ---
@@ -151,22 +394,41 @@ pub fn connect(
                 return;
             }
             let active = button.is_active();
-            {
+            let (selection_cleared, save_error) = {
                 let mut s = state.borrow_mut();
-                let Some(note) = s.selected_note_mut() else { return };
+                let Some(note) = s.selected_note_mut() else {
+                    return;
+                };
                 if note.is_pinned == active {
                     return;
                 }
                 note.is_pinned = active;
                 note.touch();
                 let note = note.clone();
-                let _ = s.store.save(&note);
-                // Re-sort: pinned notes float to the top, so the note must
-                // physically move sections. refresh_list alone keeps its old
-                // position because it filters but doesn't sort.
-                s.reload();
+                match s.store.save(&note) {
+                    Ok(()) => {
+                        // Re-sort: pinned notes float to the top.
+                        s.reload();
+                        (s.clear_selection_if_hidden(), None)
+                    }
+                    Err(e) => {
+                        // Restore the last good disk state; never show a pin
+                        // change that autosave failed to persist.
+                        s.reload();
+                        (false, Some(e.to_string()))
+                    }
+                }
+            };
+            if let Some(error) = save_error {
+                load_editor(&state, &widgets);
+                toast(&widgets, &format!("Could not update pin: {error}"));
+                return;
             }
+            refresh_sidebar(&state, &widgets);
             refresh_list(&state, &widgets);
+            if selection_cleared {
+                load_editor(&state, &widgets);
+            }
         });
     }
 
@@ -203,25 +465,42 @@ pub fn connect(
                 return;
             }
             let active = button.is_active();
-            let message = {
+            let (message, selection_cleared, save_error) = {
                 let mut s = state.borrow_mut();
-                let Some(note) = s.selected_note_mut() else { return };
+                let Some(note) = s.selected_note_mut() else {
+                    return;
+                };
                 if note.is_archived() == active {
                     return;
                 }
                 note.archived_at = active.then(crate::model::now_millis);
                 note.touch();
                 let note = note.clone();
-                let _ = s.store.save(&note);
-                // Archiving removes the note from the list you're looking at,
-                // so clear the selection rather than leave a stale editor open.
-                if s.filter != Filter::Archived {
-                    s.selected = None;
+                match s.store.save(&note) {
+                    Ok(()) => (
+                        if active { "Archived" } else { "Unarchived" },
+                        s.clear_selection_if_hidden(),
+                        None,
+                    ),
+                    Err(e) => {
+                        s.reload();
+                        ("", false, Some(e.to_string()))
+                    }
                 }
-                if active { "Archived" } else { "Unarchived" }
             };
+            if let Some(error) = save_error {
+                load_editor(&state, &widgets);
+                toast(
+                    &widgets,
+                    &format!("Could not update archive state: {error}"),
+                );
+                return;
+            }
+            refresh_sidebar(&state, &widgets);
             refresh_list(&state, &widgets);
-            load_editor(&state, &widgets);
+            if selection_cleared {
+                load_editor(&state, &widgets);
+            }
             toast(&widgets, message);
         });
     }
@@ -230,24 +509,35 @@ pub fn connect(
     {
         let (state, widgets) = (state.clone(), widgets.clone());
         delete_button.connect_clicked(move |_| {
-            let message = {
+            let result = {
                 let mut s = state.borrow_mut();
-                let Some(note) = s.selected_note().cloned() else { return };
-                let msg = if note.is_trashed() {
+                let Some(note) = s.selected_note().cloned() else {
+                    return;
+                };
+                let (result, msg) = if note.is_trashed() {
                     // Already in the trash: this is the permanent delete.
-                    let _ = s.store.delete(&note.id);
-                    "Note deleted"
+                    (s.store.delete(&note.id), "Note deleted")
                 } else {
                     let mut note = note;
                     note.trashed_at = Some(crate::model::now_millis());
                     note.touch();
-                    let _ = s.store.save(&note);
-                    "Moved to trash"
+                    (s.store.save(&note), "Moved to trash")
                 };
                 s.reload();
-                s.selected = None;
-                msg
+                if result.is_ok() {
+                    s.selected = None;
+                }
+                result.map(|()| msg)
             };
+            let message = match result {
+                Ok(message) => message,
+                Err(e) => {
+                    load_editor(&state, &widgets);
+                    toast(&widgets, &format!("Could not delete note: {e}"));
+                    return;
+                }
+            };
+            refresh_sidebar(&state, &widgets);
             refresh_list(&state, &widgets);
             load_editor(&state, &widgets);
             toast(&widgets, message);
@@ -258,16 +548,27 @@ pub fn connect(
     {
         let (state, widgets) = (state.clone(), widgets.clone());
         widgets.clone().restore_button.connect_clicked(move |_| {
-            {
+            let result = {
                 let mut s = state.borrow_mut();
-                let Some(mut note) = s.selected_note().cloned() else { return };
+                let Some(mut note) = s.selected_note().cloned() else {
+                    return;
+                };
                 note.trashed_at = None;
                 note.touch();
-                let _ = s.store.save(&note);
+                let result = s.store.save(&note);
                 s.reload();
-                // The note leaves the trash view, so nothing stays selected here.
-                s.selected = None;
+                if result.is_ok() {
+                    // The note leaves the trash view, so nothing stays selected here.
+                    s.selected = None;
+                }
+                result
+            };
+            if let Err(e) = result {
+                load_editor(&state, &widgets);
+                toast(&widgets, &format!("Could not restore note: {e}"));
+                return;
             }
+            refresh_sidebar(&state, &widgets);
             refresh_list(&state, &widgets);
             load_editor(&state, &widgets);
             toast(&widgets, "Restored");
@@ -294,9 +595,12 @@ pub fn connect(
     // --- server switch ---
     {
         let (state, widgets) = (state.clone(), widgets.clone());
-        widgets.clone().server_row.connect_active_notify(move |row| {
-            set_server_running(&state, &widgets, row.is_active());
-        });
+        widgets
+            .clone()
+            .server_row
+            .connect_active_notify(move |row| {
+                set_server_running(&state, &widgets, row.is_active());
+            });
     }
 }
 
@@ -322,7 +626,11 @@ pub fn install_color_css(state: &Shared) {
     for color in &colors {
         let class = super::window::color_css_class(color);
         // Pastel fills need dark text; a dark custom colour needs light text.
-        let fg = if crate::model::is_light_color(color) { "#1c1c1c" } else { "#ffffff" };
+        let fg = if crate::model::is_light_color(color) {
+            "#1c1c1c"
+        } else {
+            "#ffffff"
+        };
         css.push_str(&format!(
             "row.{class} {{ background-color: {color}; color: {fg}; border-radius: 10px; }}\n             row.{class} .dim-label {{ color: {fg}; opacity: 0.7; }}\n             row.{class}:selected {{ background-image: linear-gradient(rgba(0,0,0,.18), rgba(0,0,0,.18)); }}\n"
         ));
@@ -364,8 +672,16 @@ pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
             Filter::Pinned => SidebarTarget::Pinned,
             Filter::Archived => SidebarTarget::Archived,
             Filter::Trash => SidebarTarget::Trash,
-            Filter::Folder => s.folder.clone().map(SidebarTarget::Folder).unwrap_or(SidebarTarget::Notes),
-            Filter::Tag => s.tag.clone().map(SidebarTarget::Tag).unwrap_or(SidebarTarget::Notes),
+            Filter::Folder => s
+                .folder
+                .clone()
+                .map(SidebarTarget::Folder)
+                .unwrap_or(SidebarTarget::Notes),
+            Filter::Tag => s
+                .tag
+                .clone()
+                .map(SidebarTarget::Tag)
+                .unwrap_or(SidebarTarget::Notes),
             Filter::Notes => SidebarTarget::Notes,
         }
     };
@@ -378,7 +694,9 @@ pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
     let mut rows: Vec<(gtk::ListBoxRow, SidebarTarget)> = Vec::new();
 
     let mut add_row = |icon: &str, label: &str, count: Option<usize>, target: SidebarTarget| {
-        let row = adw::ActionRow::builder().title(glib::markup_escape_text(label)).build();
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(label))
+            .build();
         row.add_prefix(&gtk::Image::from_icon_name(icon));
         if let Some(count) = count {
             // The count is the context mobile's folder cards carry and a flat
@@ -401,7 +719,8 @@ pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
         ("view-conceal-symbolic", "Archived", SidebarTarget::Archived),
         ("user-trash-symbolic", "Trash", SidebarTarget::Trash),
     ] {
-        add_row(icon, label, None, target);
+        let count = state.borrow().target_count(&target);
+        add_row(icon, label, Some(count), target);
     }
 
     let (folders, tags) = {
@@ -412,7 +731,9 @@ pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
     if !folders.is_empty() {
         sidebar.append(&section_header("Folders"));
         for folder in folders {
-            add_row("folder-symbolic", &folder, None, SidebarTarget::Folder(folder.clone()));
+            let target = SidebarTarget::Folder(folder.clone());
+            let count = state.borrow().target_count(&target);
+            add_row("folder-symbolic", &folder, Some(count), target);
             // Visible ⋮ menu (discoverable, unlike a hidden right-click) with
             // Delete. Fetch the row from the sidebar — `rows` is borrowed by add_row.
             if let Some(row) = sidebar.last_child().and_downcast::<adw::ActionRow>() {
@@ -424,7 +745,12 @@ pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
     if !tags.is_empty() {
         sidebar.append(&section_header("Tags"));
         for (tag, count) in tags {
-            add_row("tag-symbolic", &tag, Some(count), SidebarTarget::Tag(tag.clone()));
+            add_row(
+                "tag-symbolic",
+                &tag,
+                Some(count),
+                SidebarTarget::Tag(tag.clone()),
+            );
             if let Some(row) = sidebar.last_child().and_downcast::<adw::ActionRow>() {
                 attach_row_menu(&row, state, widgets, RowKind::Tag(tag.clone()));
             }
@@ -432,7 +758,10 @@ pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
     }
 
     // Reselect what was active; fall back to the first row if it vanished.
-    let restored = rows.iter().find(|(_, t)| *t == current).map(|(r, _)| r.clone());
+    let restored = rows
+        .iter()
+        .find(|(_, t)| *t == current)
+        .map(|(r, _)| r.clone());
     state.borrow_mut().rebuilding = false;
     if let Some(row) = restored.or_else(|| sidebar.row_at_index(0)) {
         sidebar.select_row(Some(&row));
@@ -441,7 +770,10 @@ pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
 
 /// Non-selectable divider row for the note list ("Pinned" / "Others").
 fn list_section_header(label: &str) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::builder().selectable(false).activatable(false).build();
+    let row = gtk::ListBoxRow::builder()
+        .selectable(false)
+        .activatable(false)
+        .build();
     unsafe { row.set_data("section-header", true) };
     row.set_child(Some(
         &gtk::Label::builder()
@@ -484,7 +816,11 @@ pub fn refresh_list(state: &Shared, widgets: &Rc<Widgets>) {
             Filter::Archived => "Archived".to_string(),
             Filter::Trash => "Trash".to_string(),
             Filter::Folder => s.folder.clone().unwrap_or_else(|| "Folder".to_string()),
-            Filter::Tag => s.tag.clone().map(|t| format!("#{t}")).unwrap_or_else(|| "Tag".to_string()),
+            Filter::Tag => s
+                .tag
+                .clone()
+                .map(|t| format!("#{t}"))
+                .unwrap_or_else(|| "Tag".to_string()),
         };
         let count = s.visible_notes().len();
         widgets.list_page.set_title(&title);
@@ -529,7 +865,11 @@ pub fn refresh_list(state: &Shared, widgets: &Rc<Widgets>) {
     for note in state.borrow().visible_notes() {
         // Insert a non-selectable header when crossing the pinned→others line.
         if show_sections && last_section != Some(note.is_pinned) {
-            list.append(&list_section_header(if note.is_pinned { "Pinned" } else { "Others" }));
+            list.append(&list_section_header(if note.is_pinned {
+                "Pinned"
+            } else {
+                "Others"
+            }));
             last_section = Some(note.is_pinned);
         }
 
@@ -583,17 +923,27 @@ pub fn refresh_list(state: &Shared, widgets: &Rc<Widgets>) {
 /// Used by every checklist edit; the note is cloned out before saving so the
 /// `RefCell` borrow is released before any handler can re-enter.
 fn commit(state: &Shared, widgets: &Rc<Widgets>, mutate: impl FnOnce(&mut crate::model::Note)) {
-    {
+    let saved = {
         let mut s = state.borrow_mut();
-        let Some(note) = s.selected_note_mut() else { return };
+        let Some(note) = s.selected_note_mut() else {
+            return;
+        };
         mutate(note);
         note.touch();
         let snapshot = note.clone();
-        if let Err(e) = s.store.save(&snapshot) {
-            eprintln!("failed to save note: {e}");
-        }
+        s.store.save(&snapshot)
+    };
+    if let Err(e) = saved {
+        eprintln!("failed to save note: {e}");
+        mark_save_failed(widgets);
+    } else {
+        mark_saved(widgets);
     }
-    refresh_list(state, widgets);
+    // Deferred, never synchronous: commit runs from TextBuffer::changed
+    // handlers (checklist items, colour, tags), and rebuilding list rows
+    // during the input method's key dispatch corrupts rows and can drop the
+    // selection — which then silently swallows every following commit.
+    schedule_list_refresh(state, widgets);
 }
 
 /// Rebuilds the checklist body for the selected note.
@@ -601,31 +951,98 @@ fn commit(state: &Shared, widgets: &Rc<Widgets>, mutate: impl FnOnce(&mut crate:
 /// Checked items sink below a "N completed" divider, matching the mobile
 /// layout — the useful items stay at the top of the list.
 pub fn build_checklist(state: &Shared, widgets: &Rc<Widgets>) {
+    build_checklist_focus(state, widgets, None);
+}
+
+/// Appends a fresh empty item to the open checklist note and focuses its
+/// entry. Shared by the "Add item" button and Ctrl+Alt+N.
+pub fn add_checklist_item(state: &Shared, widgets: &Rc<Widgets>) {
+    let new_id = crate::model::new_uuid();
+    {
+        let new_id = new_id.clone();
+        commit(state, widgets, move |note| {
+            let items = note.checklist_items.get_or_insert_with(Vec::new);
+            let order = items.iter().map(|i| i.order).max().unwrap_or(-1) + 1;
+            items.push(crate::model::ChecklistItem {
+                id: new_id.clone(),
+                text: String::new(),
+                is_checked: false,
+                order,
+                original_order: order,
+                created_at: crate::model::now_millis(),
+                indentation_level: 0,
+            });
+        });
+    }
+    build_checklist_focus(state, widgets, Some(&new_id));
+}
+
+fn build_checklist_focus(state: &Shared, widgets: &Rc<Widgets>, focus_id: Option<&str>) {
     let container = &widgets.checklist_box;
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
 
-    let Some(note) = state.borrow().selected_note().cloned() else { return };
+    let Some(note) = state.borrow().selected_note().cloned() else {
+        return;
+    };
     let mut items = note.checklist_items.clone().unwrap_or_default();
     items.sort_by_key(|i| i.order);
 
     let (open, done): (Vec<_>, Vec<_>) = items.iter().cloned().partition(|i| !i.is_checked);
 
-    let mut add_row = |item: &crate::model::ChecklistItem| {
+    let add_row = |item: &crate::model::ChecklistItem| {
         let row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(6)
             .build();
 
-        let check = gtk::CheckButton::builder().active(item.is_checked).build();
-        let entry = gtk::Entry::builder()
-            .text(&item.text)
-            .hexpand(true)
-            .has_frame(false)
+        let check = gtk::CheckButton::builder()
+            .active(item.is_checked)
+            .valign(gtk::Align::Start)
             .build();
+        // A TextView, not an Entry: one item may hold several lines (Enter
+        // inserts a newline) and must wrap visibly while staying one item
+        // with one checkbox.
+        let entry = gtk::TextView::builder()
+            .hexpand(true)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .top_margin(4)
+            .bottom_margin(4)
+            .build();
+        entry.buffer().set_text(&item.text);
+        entry.add_css_class("inline-item");
         if item.is_checked {
             entry.add_css_class("dim-label");
+        }
+        // Enter = new item (the fast way to write a list); Ctrl+Enter = newline
+        // inside this item. Capture phase, so the TextView's own Return
+        // handling never sees the key.
+        {
+            let (state, widgets) = (state.clone(), widgets.clone());
+            let entry_weak = entry.downgrade();
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            keys.connect_key_pressed(move |_, key, _, modifiers| {
+                if key != gtk::gdk::Key::Return && key != gtk::gdk::Key::KP_Enter {
+                    return glib::Propagation::Proceed;
+                }
+                if modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                    if let Some(entry) = entry_weak.upgrade() {
+                        entry.buffer().insert_at_cursor("\n");
+                    }
+                } else {
+                    // Defer: adding an item rebuilds the checklist, and tearing
+                    // down the TextView that is still dispatching this very key
+                    // event corrupts the rows intermittently.
+                    let (state, widgets) = (state.clone(), widgets.clone());
+                    glib::idle_add_local_once(move || {
+                        add_checklist_item(&state, &widgets);
+                    });
+                }
+                glib::Propagation::Stop
+            });
+            entry.add_controller(keys);
         }
         let remove = gtk::Button::builder()
             .icon_name("window-close-symbolic")
@@ -655,15 +1072,15 @@ pub fn build_checklist(state: &Shared, widgets: &Rc<Widgets>) {
         }
         {
             let (state, widgets, id) = (state.clone(), widgets.clone(), id.clone());
-            entry.connect_changed(move |e| {
+            entry.buffer().connect_changed(move |b| {
                 if state.borrow().loading {
                     return;
                 }
-                let text = e.text().to_string();
+                let text = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
                 commit(&state, &widgets, |note| {
                     if let Some(items) = note.checklist_items.as_mut() {
                         if let Some(i) = items.iter_mut().find(|i| i.id == id) {
-                            i.text = text;
+                            i.text = text.clone();
                         }
                     }
                 });
@@ -685,6 +1102,9 @@ pub fn build_checklist(state: &Shared, widgets: &Rc<Widgets>) {
         row.append(&entry);
         row.append(&remove);
         container.append(&row);
+        if focus_id == Some(item.id.as_str()) {
+            entry.grab_focus();
+        }
     };
 
     for item in &open {
@@ -719,28 +1139,72 @@ pub fn build_checklist(state: &Shared, widgets: &Rc<Widgets>) {
         .build();
     {
         let (state, widgets) = (state.clone(), widgets.clone());
-        add.connect_clicked(move |_| {
-            commit(&state, &widgets, |note| {
-                let items = note.checklist_items.get_or_insert_with(Vec::new);
-                let order = items.iter().map(|i| i.order).max().unwrap_or(-1) + 1;
-                items.push(crate::model::ChecklistItem {
-                    id: crate::model::new_uuid(),
-                    text: String::new(),
-                    is_checked: false,
-                    order,
-                    original_order: order,
-                    created_at: crate::model::now_millis(),
-                    indentation_level: 0,
-                });
-            });
-            build_checklist(&state, &widgets);
-            // Focus the new row so you can just start typing.
-            if let Some(last) = widgets.checklist_box.last_child() {
-                let _ = last;
-            }
-        });
+        add.connect_clicked(move |_| add_checklist_item(&state, &widgets));
     }
-    container.append(&add);
+
+    // One-time item re-sort, mirroring Android's checklist sort menu: picking
+    // an option rewrites order/originalOrder to the new positions (the result
+    // is the new manual baseline) and remembers it in checklistSortOption.
+    const SORT_OPTIONS: &[(&str, &str)] = &[
+        ("UNCHECKED_FIRST", "Unchecked first"),
+        ("CHECKED_FIRST", "Checked first"),
+        ("ALPHABETICAL_ASC", "A → Z"),
+        ("ALPHABETICAL_DESC", "Z → A"),
+        ("CREATION_DATE", "Oldest first"),
+        ("CREATION_DATE_DESC", "Newest first"),
+    ];
+    let sort_menu_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    for (option, label) in SORT_OPTIONS {
+        let pick = gtk::Button::builder()
+            .label(*label)
+            .css_classes(vec!["flat"])
+            .build();
+        let (state, widgets) = (state.clone(), widgets.clone());
+        pick.connect_clicked(move |btn| {
+            commit(&state, &widgets, |note| {
+                if let Some(items) = note.checklist_items.as_mut() {
+                    crate::model::sort_checklist(items, option);
+                }
+                note.checklist_sort_option = Some(option.to_string());
+            });
+            if let Some(pop) = btn
+                .ancestor(gtk::Popover::static_type())
+                .and_downcast::<gtk::Popover>()
+            {
+                pop.popdown();
+            }
+            build_checklist(&state, &widgets);
+        });
+        sort_menu_box.append(&pick);
+    }
+    let sort_items = gtk::MenuButton::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("view-sort-descending-symbolic")
+                .label("Sort items")
+                .build(),
+        )
+        .css_classes(vec!["flat"])
+        .halign(gtk::Align::End)
+        .hexpand(true)
+        .margin_top(8)
+        .popover(&gtk::Popover::builder().child(&sort_menu_box).build())
+        .build();
+
+    let footer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    footer.append(&add);
+    footer.append(&sort_items);
+    container.append(&footer);
 }
 
 /// Rebuilds the tag chips under the title for the selected note.
@@ -750,7 +1214,9 @@ pub fn build_tags(state: &Shared, widgets: &Rc<Widgets>) {
         container.remove(&child);
     }
 
-    let Some(note) = state.borrow().selected_note().cloned() else { return };
+    let Some(note) = state.borrow().selected_note().cloned() else {
+        return;
+    };
 
     for tag in note.labels.iter().flatten() {
         let chip = gtk::Box::builder()
@@ -811,13 +1277,27 @@ pub fn build_tags(state: &Shared, widgets: &Rc<Widgets>) {
 /// you navigate. Picking from what exists is the common case; creating is the
 /// exception.
 pub fn prompt_tags(state: &Shared, widgets: &Rc<Widgets>) {
-    let Some(note) = state.borrow().selected_note().cloned() else { return };
-    let existing: Vec<String> = state.borrow().all_tags().into_iter().map(|(t, _)| t).collect();
+    let Some(note) = state.borrow().selected_note().cloned() else {
+        return;
+    };
+    let existing: Vec<String> = state
+        .borrow()
+        .all_tags()
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
     let current: Vec<String> = note.labels.clone().unwrap_or_default();
 
     let dialog = adw::AlertDialog::builder()
         .heading("Tags")
-        .body(format!("Tags on \"{}\"", if note.title.trim().is_empty() { "Untitled" } else { &note.title }))
+        .body(format!(
+            "Tags on \"{}\"",
+            if note.title.trim().is_empty() {
+                "Untitled"
+            } else {
+                &note.title
+            }
+        ))
         .build();
 
     let content = gtk::Box::builder()
@@ -904,16 +1384,15 @@ pub fn prompt_tags(state: &Shared, widgets: &Rc<Widgets>) {
     dialog.present(Some(&parent));
 }
 
-
 pub fn load_editor(state: &Shared, widgets: &Rc<Widgets>) {
     let note = state.borrow().selected_note().cloned();
     state.borrow_mut().loading = true;
 
     match note {
         Some(note) => {
-            // The note's name lives in the big title field below, not the
-            // header — keep the header title empty so it isn't shown twice.
-            widgets.editor_page.set_title("");
+            // The visible header title is disabled, but NavigationPage still
+            // needs a non-empty title for accessibility and back navigation.
+            widgets.editor_page.set_title("Editor");
             widgets.editor_stack.set_visible_child_name("editor");
             widgets.title_entry.set_text(&note.title);
             build_tags(state, widgets);
@@ -934,27 +1413,33 @@ pub fn load_editor(state: &Shared, widgets: &Rc<Widgets>) {
                 widgets.buffer.end_irreversible_action();
                 update_undo_state(widgets);
                 widgets.save_indicator.set_label("Saved");
-                widgets.body_placeholder.set_visible(note.content.is_empty());
+                widgets
+                    .body_placeholder
+                    .set_visible(note.content.is_empty());
             }
             widgets.pin_button.set_active(note.is_pinned);
             widgets.archive_button.set_active(note.is_archived());
-            widgets.archive_button.set_tooltip_text(Some(if note.is_archived() {
-                "Unarchive note"
-            } else {
-                "Archive note"
-            }));
+            widgets
+                .archive_button
+                .set_tooltip_text(Some(if note.is_archived() {
+                    "Unarchive note (Ctrl+A or Ctrl+Shift+A while typing)"
+                } else {
+                    "Archive note (Ctrl+A or Ctrl+Shift+A while typing)"
+                }));
             // In the trash: offer Restore, and the trash button becomes the
-            // permanent delete.
+            // permanent delete. Archiving a trashed note is meaningless, so its
+            // button is greyed out until the note is restored.
             let trashed = note.is_trashed();
             widgets.restore_button.set_visible(trashed);
+            widgets.archive_button.set_sensitive(!trashed);
             widgets.delete_button.set_tooltip_text(Some(if trashed {
-                "Delete permanently"
+                "Delete permanently (Delete outside text fields)"
             } else {
-                "Move to trash"
+                "Move to trash (Delete outside text fields)"
             }));
         }
         None => {
-            widgets.editor_page.set_title("");
+            widgets.editor_page.set_title("Editor");
             widgets.editor_stack.set_visible_child_name("empty");
             widgets.title_entry.set_text("");
             widgets.buffer.begin_irreversible_action();
@@ -962,6 +1447,7 @@ pub fn load_editor(state: &Shared, widgets: &Rc<Widgets>) {
             widgets.buffer.end_irreversible_action();
             widgets.pin_button.set_active(false);
             widgets.archive_button.set_active(false);
+            widgets.archive_button.set_sensitive(true);
             widgets.restore_button.set_visible(false);
         }
     }
@@ -978,10 +1464,7 @@ pub fn load_editor(state: &Shared, widgets: &Rc<Widgets>) {
 /// outside this app changes it — a phone sync, or an external editor.
 ///
 /// Returns the watcher, which the caller must keep alive.
-pub fn start_watching(
-    state: &Shared,
-    widgets: &Rc<Widgets>,
-) -> Option<notify::RecommendedWatcher> {
+pub fn start_watching(state: &Shared, widgets: &Rc<Widgets>) -> Option<notify::RecommendedWatcher> {
     let (root, stamp) = {
         let s = state.borrow();
         (s.store.root().to_path_buf(), s.store.write_stamp.clone())
@@ -996,26 +1479,44 @@ pub fn start_watching(
         }
     };
 
+    let mut known_folders = state.borrow().store.folders().unwrap_or_default();
     let (state, widgets) = (state.clone(), widgets.clone());
     glib::timeout_add_local(
         std::time::Duration::from_millis(crate::watcher::DEBOUNCE_MS),
         move || {
             if crate::watcher::should_reload(
-                dirty.take(),
+                dirty.is_set(),
                 crate::model::now_millis(),
                 stamp.last_millis(),
             ) {
+                // Only consume after the echo window. Previously `take()` ran
+                // before this check, so an external write that happened while
+                // the desktop was saving was discarded and never retried.
+                dirty.take();
                 // Keep the selection across the reload; the note is still
                 // there unless the change deleted it.
                 let selected = state.borrow().selected.clone();
-                {
+                let (notes_changed, folders_after) = {
                     let mut s = state.borrow_mut();
+                    let before = s.notes.clone();
                     s.reload();
                     s.selected = selected.filter(|id| s.notes.iter().any(|n| &n.id == id));
+                    s.clear_selection_if_hidden();
+                    let folders_after = s.store.folders().unwrap_or_default();
+                    (s.notes != before, folders_after)
+                };
+                let folders_changed = known_folders != folders_after;
+                known_folders = folders_after;
+                // A delayed self-write event reaches here too. If disk and
+                // memory already agree, rebuilding the editor would only move
+                // the cursor and disturb typing, so do nothing.
+                if notes_changed || folders_changed {
+                    refresh_sidebar(&state, &widgets);
                 }
-                refresh_sidebar(&state, &widgets);
-                refresh_list(&state, &widgets);
-                load_editor(&state, &widgets);
+                if notes_changed {
+                    refresh_list(&state, &widgets);
+                    load_editor(&state, &widgets);
+                }
             }
             glib::ControlFlow::Continue
         },
@@ -1025,32 +1526,42 @@ pub fn start_watching(
 }
 
 pub fn set_server_running(state: &Shared, widgets: &Rc<Widgets>, run: bool) {
-    let mut s = state.borrow_mut();
-
     if !run {
-        if let Some(handle) = s.server.take() {
+        let (handle, config) = {
+            let mut s = state.borrow_mut();
+            (s.server.take(), s.config.clone())
+        };
+        if let Some(handle) = handle {
             handle.stop();
         }
-        widgets.server_status.set_text(&server_hint(&s.config, false));
-        return;
-    }
-
-    if s.server.as_ref().is_some_and(|h| h.is_running()) {
-        return;
-    }
-
-    if s.config.password.is_empty() {
-        widgets
-            .server_status
-            .set_text("Set a password before starting the server.");
+        widgets.server_status.set_text(&server_hint(&config, false));
         widgets.server_row.set_active(false);
         return;
     }
 
-    match server::start(s.config.server_config()) {
+    let config = {
+        let s = state.borrow();
+        if s.server.as_ref().is_some_and(|h| h.is_running()) {
+            return;
+        }
+        s.config.clone()
+    };
+
+    if config.password.is_empty() {
+        widgets
+            .server_status
+            .set_text("Set a password before starting the server.");
+        // No RefCell borrow is held here: changing the switch synchronously
+        // emits its notify signal and re-enters this function.
+        widgets.server_row.set_active(false);
+        return;
+    }
+
+    match server::start(config.server_config()) {
         Ok(handle) => {
-            s.server = Some(handle);
-            widgets.server_status.set_text(&server_hint(&s.config, true));
+            state.borrow_mut().server = Some(handle);
+            widgets.server_status.set_text(&server_hint(&config, true));
+            widgets.server_row.set_active(true);
         }
         Err(e) => {
             widgets
@@ -1061,17 +1572,27 @@ pub fn set_server_running(state: &Shared, widgets: &Rc<Widgets>, run: bool) {
     }
 }
 
-
 /// Creates a note of the given kind in the current folder and opens it.
 pub fn create_note(state: &Shared, widgets: &Rc<Widgets>, kind: crate::model::NoteType) {
-    let id = {
+    let (id, clear_search) = {
         let mut s = state.borrow_mut();
+        let active_tag = (s.filter == Filter::Tag).then(|| s.tag.clone()).flatten();
+        if matches!(s.filter, Filter::Archived | Filter::Trash) {
+            s.apply_target(&super::window::SidebarTarget::Notes);
+        }
+        let clear_search = !s.query.is_empty();
+        s.query.clear();
         let mut note = Note {
             // A note made while viewing a folder belongs to that folder; one
             // made in the Pinned view arrives pinned. Both match what the
             // sidebar selection implies.
-            folder_name: if s.filter == Filter::Folder { s.folder.clone() } else { None },
+            folder_name: if s.filter == Filter::Folder {
+                s.folder.clone()
+            } else {
+                None
+            },
             is_pinned: s.filter == Filter::Pinned,
+            labels: active_tag.map(|tag| vec![tag]),
             note_type: kind,
             ..Default::default()
         };
@@ -1093,9 +1614,13 @@ pub fn create_note(state: &Shared, widgets: &Rc<Widgets>, kind: crate::model::No
         }
         s.reload();
         s.selected = Some(note.id.clone());
-        note.id
+        (note.id, clear_search)
     };
     let _ = id;
+    if clear_search {
+        widgets.search.set_text("");
+    }
+    refresh_sidebar(state, widgets);
     refresh_list(state, widgets);
     load_editor(state, widgets);
     widgets.title_entry.grab_focus();
@@ -1143,6 +1668,60 @@ pub fn prompt_new_folder(state: &Shared, widgets: &Rc<Widgets>) {
     dialog.present(Some(&parent));
 }
 
+/// Applies `profile` to the running config: saves, restarts the server if it
+/// was running, and toasts. Shared by the pill buttons and the auto-switcher.
+pub fn apply_server_profile(
+    state: &Shared,
+    widgets: &Rc<Widgets>,
+    profile: &crate::config::ServerProfile,
+) {
+    let (changed, was_running) = {
+        let mut s = state.borrow_mut();
+        let changed = s.config.apply_profile(profile);
+        if changed {
+            let _ = s.config.save();
+        }
+        let running = s.server.as_ref().is_some_and(|h| h.is_running());
+        (changed, running)
+    };
+    if changed && was_running {
+        set_server_running(state, widgets, false);
+        set_server_running(state, widgets, true);
+    }
+    if changed {
+        toast(widgets, &format!("Server profile: {}", profile.name));
+    }
+}
+
+/// Watches the active network (poll, 20s) and applies the profile saved for
+/// it whenever the network changes — so a laptop moving home ↔ work ↔ hotspot
+/// picks the right server settings by itself.
+pub fn start_network_watch(state: &Shared, widgets: &Rc<Widgets>) {
+    let last = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    // One immediate check (covers "network changed while the app was off"),
+    // then the slow poll.
+    let tick = {
+        let (state, widgets, last) = (state.clone(), widgets.clone(), last.clone());
+        move || {
+            let Some(network) = crate::naming::current_network() else {
+                return;
+            };
+            if *last.borrow() == network {
+                return;
+            }
+            *last.borrow_mut() = network.clone();
+            let profile = state.borrow().config.profile_for_network(&network).cloned();
+            if let Some(profile) = profile {
+                apply_server_profile(&state, &widgets, &profile);
+            }
+        }
+    };
+    tick();
+    glib::timeout_add_seconds_local(20, move || {
+        tick();
+        glib::ControlFlow::Continue
+    });
+}
 
 /// Reflects the checked count into the bulk bar label.
 pub fn update_bulk_bar(state: &Shared, widgets: &Rc<Widgets>) {
@@ -1157,6 +1736,8 @@ pub fn connect_bulk(
     select_toggle: &gtk::ToggleButton,
     select_all: &gtk::CheckButton,
     bulk_move: &gtk::Button,
+    bulk_pin: &gtk::Button,
+    bulk_color_box: &gtk::Box,
     bulk_archive: &gtk::Button,
     bulk_delete: &gtk::Button,
 ) {
@@ -1165,8 +1746,12 @@ pub fn connect_bulk(
         let (state, widgets) = (state.clone(), widgets.clone());
         select_all.connect_toggled(move |btn| {
             let want_all = btn.is_active();
-            let ids: Vec<String> =
-                state.borrow().visible_notes().iter().map(|n| n.id.clone()).collect();
+            let ids: Vec<String> = state
+                .borrow()
+                .visible_notes()
+                .iter()
+                .map(|n| n.id.clone())
+                .collect();
             {
                 let mut s = state.borrow_mut();
                 if want_all {
@@ -1224,22 +1809,40 @@ pub fn connect_bulk(
                 };
             });
             finish_bulk(&state, &widgets);
-            toast(&widgets, &format!("{} {n}", if unarchiving { "Restored" } else { "Archived" }));
+            toast(
+                &widgets,
+                &format!("{} {n}", if unarchiving { "Restored" } else { "Archived" }),
+            );
         });
     }
 
     {
         let (state, widgets) = (state.clone(), widgets.clone());
         bulk_delete.connect_clicked(move |_| {
-            // Trash, never hard-delete — matches the single-note button and
-            // keeps the phone's retention sweep authoritative.
-            let n = state.borrow_mut().for_each_checked(|note| {
-                if note.trashed_at.is_none() {
-                    note.trashed_at = Some(crate::model::now_millis());
+            let in_trash = state.borrow().filter == Filter::Trash;
+            let msg = if in_trash {
+                // Already in the trash → this is the permanent delete (mirrors the
+                // single-note button). Hard-delete writes a deletions.json
+                // tombstone so the phone doesn't resurrect them.
+                let ids: Vec<String> = state.borrow().checked.iter().cloned().collect();
+                let mut n = 0;
+                for id in &ids {
+                    if state.borrow().store.delete(id).is_ok() {
+                        n += 1;
+                    }
                 }
-            });
+                format!("Deleted {n} permanently")
+            } else {
+                // Move to trash — never hard-delete outside the trash view.
+                let n = state.borrow_mut().for_each_checked(|note| {
+                    if note.trashed_at.is_none() {
+                        note.trashed_at = Some(crate::model::now_millis());
+                    }
+                });
+                format!("Moved {n} to trash")
+            };
             finish_bulk(&state, &widgets);
-            toast(&widgets, &format!("Moved {n} to trash"));
+            toast(&widgets, &msg);
         });
     }
 
@@ -1247,6 +1850,156 @@ pub fn connect_bulk(
         let (state, widgets) = (state.clone(), widgets.clone());
         bulk_move.connect_clicked(move |_| prompt_move_to_folder(&state, &widgets));
     }
+
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        bulk_pin.connect_clicked(move |_| {
+            // Toggle semantics: if anything checked is unpinned, pin everything;
+            // only when the whole selection is already pinned does it unpin.
+            let pin = {
+                let s = state.borrow();
+                s.notes
+                    .iter()
+                    .any(|n| s.checked.contains(&n.id) && !n.is_pinned)
+            };
+            let n = state.borrow_mut().for_each_checked(|note| {
+                note.is_pinned = pin;
+            });
+            finish_bulk(&state, &widgets);
+            toast(
+                &widgets,
+                &format!("{} {n}", if pin { "Pinned" } else { "Unpinned" }),
+            );
+        });
+    }
+
+    {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        fill_swatch_grid(bulk_color_box, move |hex| {
+            let n = state.borrow_mut().for_each_checked(|note| {
+                note.color = hex.clone();
+            });
+            // A colour may be entering the list for the first time; the rows
+            // can't paint it without a matching CSS rule.
+            install_color_css(&state);
+            finish_bulk(&state, &widgets);
+            toast(&widgets, &format!("Coloured {n}"));
+        });
+    }
+}
+
+/// Fills the sort popover: one radio per field, then an ascending/descending
+/// pair. Choices persist to config immediately and re-sort the list in place.
+pub fn connect_sort(
+    state: &Shared,
+    widgets: &Rc<Widgets>,
+    container: &gtk::Box,
+    button: &gtk::MenuButton,
+) {
+    const FIELDS: &[(&str, &str)] = &[
+        ("updated", "Updated"),
+        ("created", "Created"),
+        ("title", "Title (A–Z)"),
+        ("type", "Type"),
+        ("color", "Colour"),
+    ];
+
+    let inner = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(10)
+        .margin_end(10)
+        .build();
+
+    let apply = {
+        let (state, widgets, button) = (state.clone(), widgets.clone(), button.clone());
+        move |field: Option<&str>, ascending: Option<bool>| {
+            {
+                let mut s = state.borrow_mut();
+                if let Some(f) = field {
+                    s.config.sort_field = f.to_string();
+                }
+                if let Some(a) = ascending {
+                    s.config.sort_ascending = a;
+                }
+                if let Err(e) = s.config.save() {
+                    eprintln!("failed to save config: {e}");
+                }
+                button.set_label(&sort_button_label(&s.config));
+            }
+            refresh_list(&state, &widgets);
+        }
+    };
+    let apply = Rc::new(apply);
+
+    let current_field = state.borrow().config.sort_field.clone();
+    let mut field_group: Option<gtk::CheckButton> = None;
+    for (key, label) in FIELDS {
+        let radio = gtk::CheckButton::builder()
+            .label(*label)
+            .active(current_field == *key)
+            .build();
+        if let Some(g) = &field_group {
+            radio.set_group(Some(g));
+        } else {
+            field_group = Some(radio.clone());
+        }
+        let apply = apply.clone();
+        radio.connect_toggled(move |btn| {
+            if btn.is_active() {
+                apply(Some(key), None);
+            }
+        });
+        inner.append(&radio);
+    }
+
+    inner.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+    let ascending = state.borrow().config.sort_ascending;
+    let desc = gtk::CheckButton::builder()
+        .label("Descending")
+        .active(!ascending)
+        .build();
+    let asc = gtk::CheckButton::builder()
+        .label("Ascending")
+        .active(ascending)
+        .group(&desc)
+        .build();
+    {
+        let apply = apply.clone();
+        asc.connect_toggled(move |btn| {
+            if btn.is_active() {
+                apply(None, Some(true));
+            }
+        });
+    }
+    {
+        let apply = apply.clone();
+        desc.connect_toggled(move |btn| {
+            if btn.is_active() {
+                apply(None, Some(false));
+            }
+        });
+    }
+    inner.append(&desc);
+    inner.append(&asc);
+
+    button.set_label(&sort_button_label(&state.borrow().config));
+    container.append(&inner);
+}
+
+/// "Updated ↓"-style caption for the sort button.
+fn sort_button_label(config: &crate::config::Config) -> String {
+    let field = match config.sort_field.as_str() {
+        "created" => "Created",
+        "title" => "Title",
+        "type" => "Type",
+        "color" => "Colour",
+        _ => "Updated",
+    };
+    format!("{field} {}", if config.sort_ascending { "↑" } else { "↓" })
 }
 
 /// Applies bulk changes: reload, leave select-mode, refresh everything.
@@ -1257,10 +2010,24 @@ fn finish_bulk(state: &Shared, widgets: &Rc<Widgets>) {
         s.selecting = false;
         s.checked.clear();
     }
+    // The open note may have been swept up in the bulk action (deleted, trashed
+    // or moved) and is no longer in view — drop the selection so the editor
+    // doesn't keep showing a note that left the list.
+    let stale = {
+        let s = state.borrow();
+        match &s.selected {
+            Some(id) => !s.visible_notes().iter().any(|n| &n.id == id),
+            None => false,
+        }
+    };
+    if stale {
+        state.borrow_mut().selected = None;
+    }
     widgets.select_toggle.set_active(false);
     widgets.bulk_bar.set_visible(false);
     refresh_sidebar(state, widgets);
     refresh_list(state, widgets);
+    load_editor(state, widgets);
 }
 
 /// Folder picker for the checked notes. Includes "No folder" so a note can be
@@ -1272,17 +2039,37 @@ pub fn prompt_move_to_folder(state: &Shared, widgets: &Rc<Widgets>) {
     }
     let folders = state.borrow().store.folders().unwrap_or_default();
 
-    let dialog = adw::AlertDialog::builder().heading("Move to folder").build();
-    let list = gtk::ListBox::builder().css_classes(vec!["boxed-list"]).build();
+    let dialog = adw::AlertDialog::builder()
+        .heading("Move to folder")
+        .build();
+    let list = gtk::ListBox::builder()
+        .css_classes(vec!["boxed-list"])
+        .build();
 
     let none_row = gtk::ListBoxRow::new();
-    none_row.set_child(Some(&gtk::Label::builder().label("No folder (top level)").xalign(0.0).margin_top(8).margin_bottom(8).margin_start(8).build()));
+    none_row.set_child(Some(
+        &gtk::Label::builder()
+            .label("No folder (top level)")
+            .xalign(0.0)
+            .margin_top(8)
+            .margin_bottom(8)
+            .margin_start(8)
+            .build(),
+    ));
     unsafe { none_row.set_data("folder", String::new()) };
     list.append(&none_row);
 
     for folder in &folders {
         let row = gtk::ListBoxRow::new();
-        row.set_child(Some(&gtk::Label::builder().label(folder).xalign(0.0).margin_top(8).margin_bottom(8).margin_start(8).build()));
+        row.set_child(Some(
+            &gtk::Label::builder()
+                .label(folder)
+                .xalign(0.0)
+                .margin_top(8)
+                .margin_bottom(8)
+                .margin_start(8)
+                .build(),
+        ));
         unsafe { row.set_data("folder", folder.clone()) };
         list.append(&row);
     }
@@ -1301,13 +2088,33 @@ pub fn prompt_move_to_folder(state: &Shared, widgets: &Rc<Widgets>) {
         let target = (!folder.is_empty()).then_some(folder);
 
         let ids: Vec<String> = state.borrow().checked.iter().cloned().collect();
+        let old_folders: std::collections::BTreeSet<String> = state
+            .borrow()
+            .notes
+            .iter()
+            .filter(|note| ids.iter().any(|id| id == &note.id))
+            .filter_map(|note| note.folder_name.clone())
+            .collect();
         let mut n = 0;
         for id in ids {
             let note = state.borrow().notes.iter().find(|x| x.id == id).cloned();
             if let Some(note) = note {
-                if state.borrow().store.move_note(&note, target.clone()).is_ok() {
+                if state
+                    .borrow()
+                    .store
+                    .move_note(&note, target.clone())
+                    .is_ok()
+                {
                     n += 1;
                 }
+            }
+        }
+        // Moving the last note out of a folder should remove the now-empty
+        // shell. The helper is safe: it rechecks the store and refuses to prune
+        // a folder that still contains any note.
+        for old in old_folders {
+            if target.as_deref() != Some(old.as_str()) {
+                let _ = state.borrow().store.prune_folder_if_empty(&old);
             }
         }
         finish_bulk(&state, &widgets);
@@ -1317,17 +2124,33 @@ pub fn prompt_move_to_folder(state: &Shared, widgets: &Rc<Widgets>) {
     dialog.present(Some(&parent));
 }
 
-
 /// Fills the colour popover with one button per palette entry. Clicking sets
 /// the selected note's colour and closes the popover.
 pub fn build_color_swatches(state: &Shared, widgets: &Rc<Widgets>) {
-    let container = &widgets.color_box;
+    let (state, widgets) = (state.clone(), widgets.clone());
+    let container = widgets.color_box.clone();
+    fill_swatch_grid(&container, move |hex| {
+        set_note_color(&state, &widgets, hex);
+    });
+}
+
+/// Empties `container` and fills it with the palette grid. Clicking a swatch
+/// calls `on_pick` with the chosen hex (None = default) and closes the popover.
+fn fill_swatch_grid(container: &gtk::Box, on_pick: impl Fn(Option<String>) + 'static) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
 
-    let grid = gtk::Grid::builder().row_spacing(4).column_spacing(4).margin_top(6).margin_bottom(6).margin_start(6).margin_end(6).build();
+    let grid = gtk::Grid::builder()
+        .row_spacing(4)
+        .column_spacing(4)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
 
+    let on_pick = Rc::new(on_pick);
     for (i, (name, hex)) in super::window::PALETTE.iter().enumerate() {
         let swatch = gtk::Button::builder()
             .tooltip_text(*name)
@@ -1343,17 +2166,22 @@ pub fn build_color_swatches(state: &Shared, widgets: &Rc<Widgets>) {
             None => "button { background: transparent; }".to_string(),
         };
         provider.load_from_data(&css);
-        swatch.style_context().add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        swatch
+            .style_context()
+            .add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         if hex.is_none() {
             swatch.set_icon_name("edit-clear-symbolic");
         }
 
         let target = hex.map(|h| h.to_string());
         {
-            let (state, widgets) = (state.clone(), widgets.clone());
+            let on_pick = on_pick.clone();
             swatch.connect_clicked(move |btn| {
-                set_note_color(&state, &widgets, target.clone());
-                if let Some(pop) = btn.ancestor(gtk::Popover::static_type()).and_downcast::<gtk::Popover>() {
+                on_pick(target.clone());
+                if let Some(pop) = btn
+                    .ancestor(gtk::Popover::static_type())
+                    .and_downcast::<gtk::Popover>()
+                {
                     pop.popdown();
                 }
             });
@@ -1369,9 +2197,14 @@ fn set_note_color(state: &Shared, widgets: &Rc<Widgets>, hex: Option<String>) {
 
 /// Flashes "Saving…" then "Saved" so autosave is visible. Called after each save.
 pub fn mark_saved(widgets: &Rc<Widgets>) {
+    widgets.save_indicator.remove_css_class("error");
     widgets.save_indicator.set_label("Saved");
 }
 
+fn mark_save_failed(widgets: &Rc<Widgets>) {
+    widgets.save_indicator.add_css_class("error");
+    widgets.save_indicator.set_label("Save failed");
+}
 
 /// Greys out undo/redo when the buffer has nothing to undo or redo.
 /// Syncs undo/redo button sensitivity to the buffer. Called on note load; live
@@ -1380,9 +2213,6 @@ pub fn update_undo_state(widgets: &Rc<Widgets>) {
     widgets.undo_button.set_sensitive(widgets.buffer.can_undo());
     widgets.redo_button.set_sensitive(widgets.buffer.can_redo());
 }
-
-
-
 
 /// What a sidebar 3-dot menu acts on.
 enum RowKind {
@@ -1441,7 +2271,9 @@ fn confirm_delete_tag(state: &Shared, widgets: &Rc<Widgets>, tag: &str) {
 
     let dialog = adw::AlertDialog::builder()
         .heading(format!("Delete tag \"{tag}\"?"))
-        .body(format!("The tag will be removed from {count} note(s). The notes stay."))
+        .body(format!(
+            "The tag will be removed from {count} note(s). The notes stay."
+        ))
         .build();
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("delete", "Delete tag");
@@ -1516,7 +2348,10 @@ fn confirm_delete_folder(state: &Shared, widgets: &Rc<Widgets>, folder: &str) {
                 }
                 refresh_sidebar(&state, &widgets);
                 refresh_list(&state, &widgets);
-                toast(&widgets, &format!("Folder deleted, {moved} note(s) moved out"));
+                toast(
+                    &widgets,
+                    &format!("Folder deleted, {moved} note(s) moved out"),
+                );
             }
             Err(e) => toast(&widgets, &format!("Could not delete folder: {e}")),
         }
@@ -1526,7 +2361,12 @@ fn confirm_delete_folder(state: &Shared, widgets: &Rc<Widgets>, folder: &str) {
 
 /// Confirms, then permanently deletes every trashed note.
 pub fn confirm_empty_trash(state: &Shared, widgets: &Rc<Widgets>) {
-    let count = state.borrow().notes.iter().filter(|n| n.is_trashed()).count();
+    let count = state
+        .borrow()
+        .notes
+        .iter()
+        .filter(|n| n.is_trashed())
+        .count();
     if count == 0 {
         toast(widgets, "Trash is already empty");
         return;
@@ -1534,7 +2374,9 @@ pub fn confirm_empty_trash(state: &Shared, widgets: &Rc<Widgets>) {
 
     let dialog = adw::AlertDialog::builder()
         .heading("Empty trash?")
-        .body(format!("{count} note(s) will be permanently deleted. This cannot be undone."))
+        .body(format!(
+            "{count} note(s) will be permanently deleted. This cannot be undone."
+        ))
         .build();
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("empty", "Delete permanently");

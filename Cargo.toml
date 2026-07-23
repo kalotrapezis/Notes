@@ -1,10 +1,10 @@
 [package]
 name = "notes"
-version = "0.0.1-beta.5"
+version = "0.0.1"
 edition = "2021"
 description = "GTK4 notes app for Linux that also hosts a WebDAV sync server"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/inventory69/simple-notes-sync"
+repository = "https://github.com/kalotrapezis/Notes"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }

@@ -12,6 +12,7 @@
 
 use crate::model::Note;
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -20,6 +21,24 @@ use std::sync::OnceLock;
 /// Listing a note id here is a tombstone that stops the phone resurrecting a
 /// note the desktop hard-deleted.
 const DELETIONS_FILE: &str = "deletions.json";
+/// Upstream folder metadata. It is a JSON array, not a note payload, and must
+/// remain available over WebDAV without being parsed into the note list.
+const FOLDERS_FILE: &str = "folders.json";
+
+/// Folder metadata shared with the Android app. Directories carry note files,
+/// while this ledger carries empty folders and deletion tombstones.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FolderMeta {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<String>,
+    #[serde(default, rename = "updatedAt")]
+    updated_at: i64,
+    #[serde(default)]
+    deleted: bool,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
 
 pub struct Store {
     root: PathBuf,
@@ -56,6 +75,20 @@ impl Store {
         for (path, err) in &failures {
             eprintln!("skipping unreadable note {}: {err}", path.display());
         }
+        // A folder move over WebDAV is a PUT in the new directory plus a DELETE
+        // in the old one. If that sequence is interrupted, both copies can be
+        // left behind. Show one logical note, choosing the newest payload by
+        // the same last-write-wins rule used by sync/import.
+        let mut by_id: std::collections::BTreeMap<String, Note> = std::collections::BTreeMap::new();
+        for note in notes {
+            let replace = by_id
+                .get(&note.id)
+                .map_or(true, |current| note.updated_at > current.updated_at);
+            if replace {
+                by_id.insert(note.id.clone(), note);
+            }
+        }
+        let mut notes: Vec<Note> = by_id.into_values().collect();
         notes.sort_by(|a, b| {
             b.is_pinned
                 .cmp(&a.is_pinned)
@@ -82,18 +115,30 @@ impl Store {
 
     pub fn save(&self, note: &Note) -> Result<()> {
         self.write_stamp.touch();
-        // The note may have moved between folders; drop any stale copies first.
-        self.remove_files(&note.id)?;
-
+        if let Some(folder) = note.folder_name.as_deref().filter(|name| !name.is_empty()) {
+            self.ensure_folder_active(folder)?;
+        }
         let json_path = self.json_path(note);
-        write_atomic(&json_path, serde_json::to_string_pretty(note)?.as_bytes())
+        let json_bytes = serde_json::to_vec_pretty(note)?;
+        // Write the new copy before removing the old location. The previous
+        // delete-first order could erase a perfectly good note if the target
+        // folder was invalid, the disk filled up, or a later write failed.
+        write_atomic(&json_path, &json_bytes)
             .with_context(|| format!("writing {}", json_path.display()))?;
 
-        if self.markdown_mirror {
+        let markdown_path = if self.markdown_mirror {
             let md_path = self.markdown_path(note);
             write_atomic(&md_path, note.to_markdown().as_bytes())
                 .with_context(|| format!("writing {}", md_path.display()))?;
-        }
+            Some(md_path)
+        } else {
+            None
+        };
+
+        // Both desired files now exist. Remove stale copies left by a folder
+        // move, title rename, or disabling the Markdown mirror, but never the
+        // final paths just written.
+        self.remove_files_except(&note.id, Some(&json_path), markdown_path.as_deref())?;
         Ok(())
     }
 
@@ -107,10 +152,10 @@ impl Store {
         // "zombie"). The Android app reads notes/deletions.json and skips /
         // removes any id listed there. Without this, a hard delete on the desktop
         // is silently undone by the phone.
-        if let Err(e) = self.record_deletion(id) {
-            eprintln!("could not record deletion tombstone for {id}: {e}");
-        }
-        self.remove_files(id)
+        // Failing closed is essential: deleting the local file without a
+        // tombstone lets the phone resurrect it on the next sync.
+        self.record_deletion(id)?;
+        self.remove_files_except(id, None, None)
     }
 
     /// Appends `id` to the shared `notes/deletions.json` ledger that the Android
@@ -128,7 +173,10 @@ impl Store {
             .get_mut("deletedNotes")
             .and_then(|v| v.as_array_mut())
             .ok_or_else(|| anyhow::anyhow!("deletions.json has no deletedNotes array"))?;
-        if records.iter().any(|r| r.get("id").and_then(|v| v.as_str()) == Some(id)) {
+        if records
+            .iter()
+            .any(|r| r.get("id").and_then(|v| v.as_str()) == Some(id))
+        {
             return Ok(()); // already tombstoned
         }
         records.push(serde_json::json!({
@@ -140,14 +188,19 @@ impl Store {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, serde_json::to_string_pretty(&ledger)?)?;
+        write_atomic(&path, serde_json::to_string_pretty(&ledger)?.as_bytes())?;
         Ok(())
     }
 
-    fn remove_files(&self, id: &str) -> Result<()> {
+    fn remove_files_except(
+        &self,
+        id: &str,
+        keep_json: Option<&Path>,
+        keep_markdown: Option<&Path>,
+    ) -> Result<()> {
         for dir in walk_dirs(&self.root.join("notes"))? {
             let p = dir.join(format!("{id}.json"));
-            if p.exists() {
+            if p.exists() && keep_json != Some(p.as_path()) {
                 fs::remove_file(&p)?;
             }
         }
@@ -155,9 +208,10 @@ impl Store {
         for dir in walk_dirs(&self.root.join("notes-md"))? {
             for entry in fs::read_dir(&dir)? {
                 let p = entry?.path();
-                if p.extension().is_some_and(|e| e == "md")
+                if keep_markdown != Some(p.as_path())
+                    && p.extension().is_some_and(|e| e == "md")
                     && fs::read_to_string(&p)
-                        .map(|s| s.contains(&format!("id: {id}")))
+                        .map(|s| s.lines().any(|line| line == format!("id: {id}")))
                         .unwrap_or(false)
                 {
                     fs::remove_file(&p)?;
@@ -178,13 +232,24 @@ impl Store {
             anyhow::bail!("folder name is empty after removing illegal characters");
         }
         let path = self.root.join("notes").join(&clean);
-        if path.exists() {
+        if self
+            .folders()?
+            .iter()
+            .any(|folder| folder.to_lowercase() == clean.to_lowercase())
+        {
             anyhow::bail!("a folder called \"{clean}\" already exists");
         }
         self.write_stamp.touch();
         fs::create_dir_all(&path)?;
         if self.markdown_mirror {
             fs::create_dir_all(self.root.join("notes-md").join(&clean))?;
+        }
+        if let Err(e) = self.set_folder_deleted(&clean, false) {
+            // Creation has not become visible to the caller yet, so roll back
+            // the empty directory shells if the sync metadata could not save.
+            let _ = fs::remove_dir(&path);
+            let _ = fs::remove_dir(self.root.join("notes-md").join(&clean));
+            return Err(e);
         }
         Ok(clean)
     }
@@ -210,6 +275,7 @@ impl Store {
                 moved += 1;
             }
         }
+        self.set_folder_deleted(&clean, true)?;
         // Remove the now-empty directories in both trees. `remove_dir` only
         // succeeds if empty — a safety net against deleting a note we missed.
         let _ = fs::remove_dir(self.root.join("notes").join(&clean));
@@ -230,6 +296,7 @@ impl Store {
             return Ok(false);
         }
         let clean = sanitize_component(name);
+        self.set_folder_deleted(&clean, true)?;
         let _ = fs::remove_dir(self.root.join("notes").join(&clean));
         let _ = fs::remove_dir(self.root.join("notes-md").join(&clean));
         self.write_stamp.touch();
@@ -294,15 +361,126 @@ impl Store {
 
     /// Folder names, derived from the subdirectories that actually exist.
     pub fn folders(&self) -> Result<Vec<String>> {
-        let mut out = Vec::new();
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let metadata = self.load_folder_meta().unwrap_or_else(|e| {
+            eprintln!("could not read folder metadata: {e}");
+            Vec::new()
+        });
+        let mut by_key: BTreeMap<String, FolderMeta> = BTreeMap::new();
+        for folder in metadata {
+            if folder.name.trim().is_empty() {
+                continue;
+            }
+            let key = folder.name.to_lowercase();
+            let replace = by_key
+                .get(&key)
+                .map_or(true, |current| folder.updated_at > current.updated_at);
+            if replace {
+                by_key.insert(key, folder);
+            }
+        }
+
+        let mut out: BTreeSet<String> = by_key
+            .values()
+            .filter(|folder| !folder.deleted)
+            .map(|folder| folder.name.clone())
+            .collect();
         for entry in fs::read_dir(self.root.join("notes"))? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
-                out.push(entry.file_name().to_string_lossy().into_owned());
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // A newer tombstone beats a leftover empty directory. A
+                // directory unknown to metadata is a legacy/discovered folder.
+                if !by_key.get(&name.to_lowercase()).is_some_and(|m| m.deleted) {
+                    out.insert(name);
+                }
             }
         }
-        out.sort();
-        Ok(out)
+        Ok(out.into_iter().collect())
+    }
+
+    fn folder_meta_path(&self) -> PathBuf {
+        self.root.join("notes").join(FOLDERS_FILE)
+    }
+
+    fn load_folder_meta(&self) -> Result<Vec<FolderMeta>> {
+        let path = self.folder_meta_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Ok(Vec::new());
+        };
+        let values: Vec<serde_json::Value> =
+            serde_json::from_str(&raw).with_context(|| format!("reading {}", path.display()))?;
+        let mut folders = Vec::new();
+        for value in values {
+            match value {
+                // Backward-compatible upstream format: ["Work", "Home"].
+                serde_json::Value::String(name) if !name.trim().is_empty() => {
+                    folders.push(FolderMeta {
+                        name,
+                        color: None,
+                        updated_at: 0,
+                        deleted: false,
+                        extra: Default::default(),
+                    })
+                }
+                serde_json::Value::Object(_) => {
+                    if let Ok(folder) = serde_json::from_value::<FolderMeta>(value) {
+                        if !folder.name.trim().is_empty() {
+                            folders.push(folder);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(folders)
+    }
+
+    fn set_folder_deleted(&self, name: &str, deleted: bool) -> Result<()> {
+        let mut folders = self.load_folder_meta()?;
+        let key = name.to_lowercase();
+        if let Some(folder) = folders
+            .iter_mut()
+            .find(|folder| folder.name.to_lowercase() == key)
+        {
+            folder.name = name.to_string();
+            folder.deleted = deleted;
+            folder.updated_at = crate::model::now_millis();
+        } else {
+            folders.push(FolderMeta {
+                name: name.to_string(),
+                color: None,
+                updated_at: crate::model::now_millis(),
+                deleted,
+                extra: Default::default(),
+            });
+        }
+        folders.sort_by_key(|folder| folder.name.to_lowercase());
+        let path = self.folder_meta_path();
+        write_atomic(&path, serde_json::to_string_pretty(&folders)?.as_bytes())?;
+        self.write_stamp.touch();
+        Ok(())
+    }
+
+    fn ensure_folder_active(&self, name: &str) -> Result<()> {
+        let key = name.to_lowercase();
+        let folders = match self.load_folder_meta() {
+            Ok(folders) => folders,
+            Err(e) => {
+                // Folder metadata is auxiliary. A damaged ledger must never
+                // prevent edits to the JSON master from being saved.
+                eprintln!("could not update folder metadata: {e}");
+                return Ok(());
+            }
+        };
+        if folders
+            .iter()
+            .any(|folder| folder.name.to_lowercase() == key && !folder.deleted)
+        {
+            return Ok(());
+        }
+        self.set_folder_deleted(name, false)
     }
 }
 
@@ -326,8 +504,11 @@ fn collect(
             }
             continue;
         }
-        // The deletion ledger lives in notes/ but is not a note.
-        if path.file_name().is_some_and(|n| n == DELETIONS_FILE) {
+        // Sync metadata lives in notes/ but neither file is a note.
+        if path
+            .file_name()
+            .is_some_and(|n| n == DELETIONS_FILE || n == FOLDERS_FILE)
+        {
             continue;
         }
         if path.extension().is_some_and(|e| e == "json") {
@@ -465,13 +646,32 @@ mod tests {
     #[test]
     fn save_and_reload_round_trips() {
         let store = temp_store();
-        let note = Note { title: "Hello".into(), content: "world".into(), ..Default::default() };
+        let note = Note {
+            title: "Hello".into(),
+            content: "world".into(),
+            ..Default::default()
+        };
         store.save(&note).unwrap();
 
         let loaded = store.load_all().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].title, "Hello");
         assert!(store.root().join("notes-md/Hello.md").exists());
+    }
+
+    #[test]
+    fn greek_tonos_round_trips_in_title_and_body() {
+        let store = temp_store();
+        let note = Note {
+            title: "ά έ ή ί ό ύ ώ".into(),
+            content: "Καλημέρα· μία σημείωση με τόνο.".into(),
+            ..Default::default()
+        };
+        store.save(&note).unwrap();
+
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded[0].title, note.title);
+        assert_eq!(loaded[0].content, note.content);
     }
 
     #[test]
@@ -484,20 +684,107 @@ mod tests {
         };
         store.save(&note).unwrap();
 
-        assert!(store.root().join("notes/Work").join(format!("{}.json", note.id)).exists());
-        assert_eq!(store.load_all().unwrap()[0].folder_name.as_deref(), Some("Work"));
+        assert!(store
+            .root()
+            .join("notes/Work")
+            .join(format!("{}.json", note.id))
+            .exists());
+        assert_eq!(
+            store.load_all().unwrap()[0].folder_name.as_deref(),
+            Some("Work")
+        );
         assert_eq!(store.folders().unwrap(), vec!["Work".to_string()]);
     }
 
     #[test]
     fn moving_a_note_between_folders_leaves_no_duplicate() {
         let store = temp_store();
-        let mut note = Note { title: "Move me".into(), ..Default::default() };
+        let mut note = Note {
+            title: "Move me".into(),
+            ..Default::default()
+        };
         store.save(&note).unwrap();
         note.folder_name = Some("Archive".into());
         store.save(&note).unwrap();
 
         assert_eq!(store.load_all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_remote_move_deduplicates_by_id_and_keeps_newest() {
+        let store = temp_store();
+        let old = Note {
+            id: "same".into(),
+            title: "Old".into(),
+            updated_at: 100,
+            ..Default::default()
+        };
+        let new = Note {
+            id: "same".into(),
+            title: "New".into(),
+            updated_at: 200,
+            folder_name: Some("Work".into()),
+            ..Default::default()
+        };
+        fs::write(
+            store.root().join("notes/same.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(store.root().join("notes/Work")).unwrap();
+        fs::write(
+            store.root().join("notes/Work/same.json"),
+            serde_json::to_vec(&new).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "New");
+        assert_eq!(loaded[0].folder_name.as_deref(), Some("Work"));
+    }
+
+    #[test]
+    fn failed_move_keeps_the_last_good_copy() {
+        let store = temp_store();
+        let mut note = Note {
+            title: "Keep me".into(),
+            content: "safe".into(),
+            ..Default::default()
+        };
+        store.save(&note).unwrap();
+
+        // Linux rejects a single path component this long. Saving the move must
+        // fail without deleting the valid top-level copy first.
+        note.folder_name = Some("x".repeat(300));
+        assert!(store.save(&note).is_err());
+
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].content, "safe");
+        assert_eq!(loaded[0].folder_name, None);
+    }
+
+    #[test]
+    fn deleting_one_id_does_not_match_a_longer_frontmatter_id() {
+        let store = temp_store();
+        let short = Note {
+            id: "abc".into(),
+            title: "Short".into(),
+            ..Default::default()
+        };
+        let longer = Note {
+            id: "abcdef".into(),
+            title: "Long".into(),
+            ..Default::default()
+        };
+        store.save(&short).unwrap();
+        store.save(&longer).unwrap();
+
+        store.delete(&short.id).unwrap();
+        assert!(store.root().join("notes-md/Long.md").exists());
+        assert_eq!(store.load_all().unwrap().len(), 1);
+        assert_eq!(store.load_all().unwrap()[0].id, longer.id);
     }
 
     /// Exactly the payload shape the Android app PUTs to `/notes/<uuid>.json`,
@@ -525,14 +812,35 @@ mod tests {
 
         // Re-saving from the desktop must not drop the unmodelled field.
         store.save(note).unwrap();
-        let raw = fs::read_to_string(store.root().join("notes").join(format!("{id}.json"))).unwrap();
+        let raw =
+            fs::read_to_string(store.root().join("notes").join(format!("{id}.json"))).unwrap();
         assert!(raw.contains("someFutureField"));
+    }
+
+    #[test]
+    fn upstream_metadata_files_are_not_loaded_as_notes() {
+        let store = temp_store();
+        fs::write(
+            store.root().join("notes/folders.json"),
+            r#"[{"name":"Work"}]"#,
+        )
+        .unwrap();
+        fs::write(
+            store.root().join("notes/deletions.json"),
+            r#"{"version":1,"deletedNotes":[]}"#,
+        )
+        .unwrap();
+
+        assert!(store.load_all().unwrap().is_empty());
     }
 
     #[test]
     fn delete_removes_json_and_markdown() {
         let store = temp_store();
-        let note = Note { title: "Bye".into(), ..Default::default() };
+        let note = Note {
+            title: "Bye".into(),
+            ..Default::default()
+        };
         store.save(&note).unwrap();
         store.delete(&note.id).unwrap();
 
@@ -546,7 +854,8 @@ mod folder_tests {
     use super::*;
 
     fn temp_store() -> Store {
-        Store::new(std::env::temp_dir().join(format!("sn-fold-{}", crate::model::new_uuid()))).unwrap()
+        Store::new(std::env::temp_dir().join(format!("sn-fold-{}", crate::model::new_uuid())))
+            .unwrap()
     }
 
     #[test]
@@ -556,6 +865,13 @@ mod folder_tests {
         assert!(store.root().join("notes/Work").is_dir());
         assert!(store.root().join("notes-md/Work").is_dir());
         assert_eq!(store.folders().unwrap(), vec!["Work".to_string()]);
+        let metadata: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(store.root().join("notes/folders.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(metadata[0]["name"], "Work");
+        assert_eq!(metadata[0]["deleted"], false);
+        assert!(metadata[0]["updatedAt"].as_i64().unwrap() > 0);
     }
 
     #[test]
@@ -585,6 +901,37 @@ mod folder_tests {
         // The user's real vault is full of these.
         let store = temp_store();
         assert_eq!(store.create_folder("Σχολείο 🚸").unwrap(), "Σχολείο 🚸");
+        assert_eq!(store.create_folder("κωδικοί 🔑").unwrap(), "κωδικοί 🔑");
+    }
+
+    #[test]
+    fn metadata_only_folders_and_tombstones_control_visibility() {
+        let store = temp_store();
+        fs::write(
+            store.root().join("notes/folders.json"),
+            r#"[
+                {"name":"Remote empty","updatedAt":100,"deleted":false},
+                {"name":"Gone","updatedAt":200,"deleted":true}
+            ]"#,
+        )
+        .unwrap();
+        fs::create_dir_all(store.root().join("notes/Gone")).unwrap();
+
+        assert_eq!(store.folders().unwrap(), vec!["Remote empty".to_string()]);
+    }
+
+    #[test]
+    fn saving_an_imported_folder_note_registers_folder_metadata() {
+        let store = temp_store();
+        let note = Note {
+            folder_name: Some("Imported".into()),
+            ..Default::default()
+        };
+        store.save(&note).unwrap();
+
+        let raw = fs::read_to_string(store.root().join("notes/folders.json")).unwrap();
+        assert!(raw.contains("\"name\": \"Imported\""));
+        assert_eq!(store.folders().unwrap(), vec!["Imported".to_string()]);
     }
 }
 
@@ -595,15 +942,28 @@ mod delete_folder_tests {
 
     #[test]
     fn delete_folder_moves_notes_to_top_level() {
-        let store = Store::new(std::env::temp_dir().join(format!("sn-df-{}", crate::model::new_uuid()))).unwrap();
-        let a = Note { title: "a".into(), folder_name: Some("Work".into()), ..Default::default() };
-        let b = Note { title: "b".into(), folder_name: Some("Work".into()), ..Default::default() };
+        let store =
+            Store::new(std::env::temp_dir().join(format!("sn-df-{}", crate::model::new_uuid())))
+                .unwrap();
+        let a = Note {
+            title: "a".into(),
+            folder_name: Some("Work".into()),
+            ..Default::default()
+        };
+        let b = Note {
+            title: "b".into(),
+            folder_name: Some("Work".into()),
+            ..Default::default()
+        };
         store.save(&a).unwrap();
         store.save(&b).unwrap();
 
         let moved = store.delete_folder("Work").unwrap();
         assert_eq!(moved, 2);
-        assert!(!store.root().join("notes/Work").exists(), "folder dir should be gone");
+        assert!(
+            !store.root().join("notes/Work").exists(),
+            "folder dir should be gone"
+        );
         // Both notes survive, now at top level.
         let all = store.load_all().unwrap();
         assert_eq!(all.len(), 2);
@@ -612,10 +972,16 @@ mod delete_folder_tests {
 
     #[test]
     fn delete_empty_folder_removes_it() {
-        let store = Store::new(std::env::temp_dir().join(format!("sn-df2-{}", crate::model::new_uuid()))).unwrap();
+        let store =
+            Store::new(std::env::temp_dir().join(format!("sn-df2-{}", crate::model::new_uuid())))
+                .unwrap();
         store.create_folder("Empty").unwrap();
         assert_eq!(store.delete_folder("Empty").unwrap(), 0);
         assert!(store.folders().unwrap().is_empty());
+        let raw = fs::read_to_string(store.root().join("notes/folders.json")).unwrap();
+        let metadata: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(metadata[0]["name"], "Empty");
+        assert_eq!(metadata[0]["deleted"], true);
     }
 }
 
@@ -626,21 +992,46 @@ mod delete_tag_tests {
 
     #[test]
     fn delete_tag_strips_it_from_all_notes() {
-        let store = Store::new(std::env::temp_dir().join(format!("sn-dt-{}", crate::model::new_uuid()))).unwrap();
-        let a = Note { title: "a".into(), labels: Some(vec!["work".into(), "urgent".into()]), ..Default::default() };
-        let b = Note { title: "b".into(), labels: Some(vec!["work".into()]), ..Default::default() };
-        let c = Note { title: "c".into(), labels: Some(vec!["home".into()]), ..Default::default() };
-        for n in [&a, &b, &c] { store.save(n).unwrap(); }
+        let store =
+            Store::new(std::env::temp_dir().join(format!("sn-dt-{}", crate::model::new_uuid())))
+                .unwrap();
+        let a = Note {
+            title: "a".into(),
+            labels: Some(vec!["work".into(), "urgent".into()]),
+            ..Default::default()
+        };
+        let b = Note {
+            title: "b".into(),
+            labels: Some(vec!["work".into()]),
+            ..Default::default()
+        };
+        let c = Note {
+            title: "c".into(),
+            labels: Some(vec!["home".into()]),
+            ..Default::default()
+        };
+        for n in [&a, &b, &c] {
+            store.save(n).unwrap();
+        }
 
         let n = store.delete_tag("work").unwrap();
         assert_eq!(n, 2, "two notes had 'work'");
         let all = store.load_all().unwrap();
-        assert!(all.iter().all(|note| !note.labels.iter().flatten().any(|l| l == "work")));
+        assert!(all
+            .iter()
+            .all(|note| !note.labels.iter().flatten().any(|l| l == "work")));
         // A note left with no labels becomes None, not an empty vec.
         let b_after = all.iter().find(|n| n.title == "b").unwrap();
         assert_eq!(b_after.labels, None);
         // Unrelated tag untouched.
-        assert!(all.iter().find(|n| n.title == "c").unwrap().labels.as_ref().unwrap().contains(&"home".to_string()));
+        assert!(all
+            .iter()
+            .find(|n| n.title == "c")
+            .unwrap()
+            .labels
+            .as_ref()
+            .unwrap()
+            .contains(&"home".to_string()));
     }
 }
 
@@ -651,14 +1042,20 @@ mod prune_and_trash_tests {
 
     #[test]
     fn prune_removes_only_empty_folders() {
-        let store = Store::new(std::env::temp_dir().join(format!("sn-pr-{}", crate::model::new_uuid()))).unwrap();
+        let store =
+            Store::new(std::env::temp_dir().join(format!("sn-pr-{}", crate::model::new_uuid())))
+                .unwrap();
         store.create_folder("Work").unwrap();
         // Empty → pruned.
         assert!(store.prune_folder_if_empty("Work").unwrap());
         assert!(store.folders().unwrap().is_empty());
 
         // Non-empty → kept.
-        let n = Note { title: "x".into(), folder_name: Some("Keep".into()), ..Default::default() };
+        let n = Note {
+            title: "x".into(),
+            folder_name: Some("Keep".into()),
+            ..Default::default()
+        };
         store.save(&n).unwrap();
         assert!(!store.prune_folder_if_empty("Keep").unwrap());
         assert_eq!(store.folders().unwrap(), vec!["Keep".to_string()]);
@@ -666,9 +1063,18 @@ mod prune_and_trash_tests {
 
     #[test]
     fn empty_trash_deletes_only_trashed() {
-        let store = Store::new(std::env::temp_dir().join(format!("sn-et-{}", crate::model::new_uuid()))).unwrap();
-        let live = Note { title: "live".into(), ..Default::default() };
-        let trashed = Note { title: "gone".into(), trashed_at: Some(crate::model::now_millis()), ..Default::default() };
+        let store =
+            Store::new(std::env::temp_dir().join(format!("sn-et-{}", crate::model::new_uuid())))
+                .unwrap();
+        let live = Note {
+            title: "live".into(),
+            ..Default::default()
+        };
+        let trashed = Note {
+            title: "gone".into(),
+            trashed_at: Some(crate::model::now_millis()),
+            ..Default::default()
+        };
         store.save(&live).unwrap();
         store.save(&trashed).unwrap();
 
@@ -680,12 +1086,25 @@ mod prune_and_trash_tests {
 
     #[test]
     fn sweep_trash_respects_the_retention_window() {
-        let store = Store::new(std::env::temp_dir().join(format!("sn-sw-{}", crate::model::new_uuid()))).unwrap();
+        let store =
+            Store::new(std::env::temp_dir().join(format!("sn-sw-{}", crate::model::new_uuid())))
+                .unwrap();
         let day = 86_400_000i64;
         let now = crate::model::now_millis();
-        let live = Note { title: "live".into(), ..Default::default() };
-        let recent = Note { title: "recent".into(), trashed_at: Some(now - 2 * day), ..Default::default() };
-        let old = Note { title: "old".into(), trashed_at: Some(now - 40 * day), ..Default::default() };
+        let live = Note {
+            title: "live".into(),
+            ..Default::default()
+        };
+        let recent = Note {
+            title: "recent".into(),
+            trashed_at: Some(now - 2 * day),
+            ..Default::default()
+        };
+        let old = Note {
+            title: "old".into(),
+            trashed_at: Some(now - 40 * day),
+            ..Default::default()
+        };
         store.save(&live).unwrap();
         store.save(&recent).unwrap();
         store.save(&old).unwrap();
@@ -693,20 +1112,31 @@ mod prune_and_trash_tests {
         // 30-day window: only the 40-day-old note is swept. The recent trash and
         // the live note stay.
         assert_eq!(store.sweep_trash(30).unwrap(), 1);
-        let mut titles: Vec<_> = store.load_all().unwrap().into_iter().map(|n| n.title).collect();
+        let mut titles: Vec<_> = store
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.title)
+            .collect();
         titles.sort();
         assert_eq!(titles, vec!["live".to_string(), "recent".to_string()]);
     }
 
     #[test]
     fn delete_writes_a_tombstone_the_phone_can_read() {
-        let store = Store::new(std::env::temp_dir().join(format!("sn-tomb-{}", crate::model::new_uuid()))).unwrap();
-        let note = Note { title: "bye".into(), ..Default::default() };
+        let store =
+            Store::new(std::env::temp_dir().join(format!("sn-tomb-{}", crate::model::new_uuid())))
+                .unwrap();
+        let note = Note {
+            title: "bye".into(),
+            ..Default::default()
+        };
         let id = note.id.clone();
         store.save(&note).unwrap();
         store.delete(&id).unwrap();
 
-        let ledger = std::fs::read_to_string(store.root().join("notes").join("deletions.json")).unwrap();
+        let ledger =
+            std::fs::read_to_string(store.root().join("notes").join("deletions.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&ledger).unwrap();
         assert_eq!(v["version"], 1);
         let recs = v["deletedNotes"].as_array().unwrap();
@@ -719,15 +1149,23 @@ mod prune_and_trash_tests {
         // must not duplicate the tombstone.
         assert!(store.load_all().unwrap().is_empty());
         store.record_deletion(&id).unwrap();
-        let v2: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(store.root().join("notes").join("deletions.json")).unwrap()).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(store.root().join("notes").join("deletions.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(v2["deletedNotes"].as_array().unwrap().len(), 1);
     }
 
     #[test]
     fn sweep_trash_zero_days_keeps_everything() {
-        let store = Store::new(std::env::temp_dir().join(format!("sn-sw0-{}", crate::model::new_uuid()))).unwrap();
-        let ancient = Note { title: "ancient".into(), trashed_at: Some(0), ..Default::default() };
+        let store =
+            Store::new(std::env::temp_dir().join(format!("sn-sw0-{}", crate::model::new_uuid())))
+                .unwrap();
+        let ancient = Note {
+            title: "ancient".into(),
+            trashed_at: Some(0),
+            ..Default::default()
+        };
         store.save(&ancient).unwrap();
         // 0 = keep forever: even a note trashed at the epoch survives.
         assert_eq!(store.sweep_trash(0).unwrap(), 0);

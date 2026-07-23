@@ -81,9 +81,7 @@ pub fn parse(md: &str) -> Parsed {
 fn parse_line(line: &str, out: &mut Parsed, line_start: usize) {
     // Heading: 1..6 '#' then a space. Applies to the whole (marker-stripped) line.
     let hashes = line.chars().take_while(|&c| c == '#').count();
-    let (content, heading) = if (1..=6).contains(&hashes)
-        && line.chars().nth(hashes) == Some(' ')
-    {
+    let (content, heading) = if (1..=6).contains(&hashes) && line.chars().nth(hashes) == Some(' ') {
         (&line[hashes + 1..], Some(hashes as u8))
     } else {
         (line, None)
@@ -96,7 +94,11 @@ fn parse_line(line: &str, out: &mut Parsed, line_start: usize) {
     if let Some(level) = heading {
         // A heading with no text still occupies its line; span the line's text.
         let _ = line_start;
-        out.spans.push(Span { start: inline_start, end: inline_end, kind: Kind::Heading(level) });
+        out.spans.push(Span {
+            start: inline_start,
+            end: inline_end,
+            kind: Kind::Heading(level),
+        });
     }
 }
 
@@ -117,12 +119,18 @@ fn parse_inline(text: &str, out: &mut Parsed, base: usize) {
             let disp_start = base + out.text.chars().count() - base_text_len(out, base);
             // Append the inner text (marker-free) and record the span over it.
             let start = out.text.chars().count();
-            let inner: String = chars[i + marker.len()..i + marker.len() + inner_len].iter().collect();
+            let inner: String = chars[i + marker.len()..i + marker.len() + inner_len]
+                .iter()
+                .collect();
             // Inner may itself contain other markers; parse recursively.
             let before = out.text.chars().count();
             parse_inline(&inner, out, before);
             let end = out.text.chars().count();
-            out.spans.push(Span { start, end, kind: Kind::Inline(style) });
+            out.spans.push(Span {
+                start,
+                end,
+                kind: Kind::Inline(style),
+            });
             let _ = disp_start;
             i += consumed;
         } else {
@@ -231,7 +239,14 @@ mod tests {
         let p = parse("a **b** c");
         assert_eq!(p.text, "a b c"); // markers gone from display
         assert_eq!(p.spans.len(), 1);
-        assert_eq!(p.spans[0], Span { start: 2, end: 3, kind: Kind::Inline(Style::BOLD) });
+        assert_eq!(
+            p.spans[0],
+            Span {
+                start: 2,
+                end: 3,
+                kind: Kind::Inline(Style::BOLD)
+            }
+        );
     }
 
     #[test]

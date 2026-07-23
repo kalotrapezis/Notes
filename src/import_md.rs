@@ -49,8 +49,13 @@ impl ImportReport {
                 OrganizeMode::Tags => {
                     if let Some(folder) = note.folder_name.take() {
                         let labels = note.labels.get_or_insert_with(Vec::new);
-                        if !labels.iter().any(|l| l.eq_ignore_ascii_case(&folder)) {
-                            labels.push(folder);
+                        // A nested Obsidian path becomes one tag per level. A
+                        // single synthetic tag such as "School / Projects" is
+                        // neither what the user selected nor useful for filtering.
+                        for component in folder_components(&folder) {
+                            if !contains_label(labels, &component) {
+                                labels.push(component);
+                            }
                         }
                     }
                 }
@@ -60,9 +65,67 @@ impl ImportReport {
                             note.folder_name = Some(first);
                         }
                     }
+                    // "Folders" is an exclusive organisation choice. Keeping
+                    // every original tag as well made the result look arbitrary
+                    // and indistinguishable from As-is.
+                    note.labels = None;
                 }
             }
         }
+    }
+
+    /// Commits an import while applying an explicit organisation choice even
+    /// to notes imported before. Newer local text is preserved: only folder and
+    /// labels are changed when the local note wins the timestamp comparison.
+    pub fn commit_reorganized(
+        &self,
+        store: &crate::store::Store,
+        existing: &[Note],
+        force_organization: bool,
+    ) -> (usize, usize, usize) {
+        use std::collections::HashMap;
+        let by_id: HashMap<&str, &Note> = existing
+            .iter()
+            .map(|note| (note.id.as_str(), note))
+            .collect();
+
+        let (mut added, mut updated, mut failed) = (0, 0, 0);
+        for imported in &self.imported {
+            match by_id.get(imported.id.as_str()).copied() {
+                None => {
+                    if store.save(imported).is_ok() {
+                        added += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                Some(local) if local.updated_at < imported.updated_at => {
+                    if store.save(imported).is_ok() {
+                        updated += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                Some(local) if force_organization => {
+                    let mut merged = local.clone();
+                    if merged.folder_name == imported.folder_name
+                        && merged.labels == imported.labels
+                    {
+                        continue;
+                    }
+                    merged.folder_name = imported.folder_name.clone();
+                    merged.labels = imported.labels.clone();
+                    merged.touch();
+                    if store.save(&merged).is_ok() {
+                        updated += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        (added, updated, failed)
     }
 
     /// Writes every parsed note to the store, treating a note whose id already
@@ -73,8 +136,10 @@ impl ImportReport {
     /// than duplicating — see the id derivation in each importer.
     pub fn commit(&self, store: &crate::store::Store, existing: &[Note]) -> (usize, usize, usize) {
         use std::collections::HashMap;
-        let by_id: HashMap<&str, i64> =
-            existing.iter().map(|n| (n.id.as_str(), n.updated_at)).collect();
+        let by_id: HashMap<&str, i64> = existing
+            .iter()
+            .map(|n| (n.id.as_str(), n.updated_at))
+            .collect();
 
         let (mut added, mut updated, mut failed) = (0, 0, 0);
         for note in &self.imported {
@@ -83,10 +148,18 @@ impl ImportReport {
                 // skip, so an import never clobbers a fresher local edit.
                 Some(&on_disk) if on_disk >= note.updated_at => continue,
                 Some(_) => {
-                    if store.save(note).is_ok() { updated += 1 } else { failed += 1 }
+                    if store.save(note).is_ok() {
+                        updated += 1
+                    } else {
+                        failed += 1
+                    }
                 }
                 None => {
-                    if store.save(note).is_ok() { added += 1 } else { failed += 1 }
+                    if store.save(note).is_ok() {
+                        added += 1
+                    } else {
+                        failed += 1
+                    }
                 }
             }
         }
@@ -99,7 +172,9 @@ impl ImportReport {
 pub fn scan_vault(root: &Path) -> Result<ImportReport> {
     let mut report = ImportReport::default();
     walk(root, root, &mut report)?;
-    report.imported.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    report
+        .imported
+        .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     Ok(report)
 }
 
@@ -127,9 +202,11 @@ fn walk(root: &Path, dir: &Path, report: &mut ImportReport) -> Result<()> {
             continue;
         }
 
-        match std::fs::read_to_string(&path).map_err(anyhow::Error::from).and_then(|text| {
-            parse(&text, &path, root).ok_or_else(|| anyhow::anyhow!("no parsable content"))
-        }) {
+        match std::fs::read_to_string(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| {
+                parse(&text, &path, root).ok_or_else(|| anyhow::anyhow!("no parsable content"))
+            }) {
             Ok(note) => report.imported.push(note),
             Err(e) => report.skipped.push((path, e.to_string())),
         }
@@ -154,8 +231,14 @@ pub fn parse(text: &str, path: &Path, root: &Path) -> Option<Note> {
         .or_else(|| heading_title(body))
         .unwrap_or(stem);
 
-    let created = front.iter().find(|(k, _)| k == "created").and_then(|(_, v)| parse_iso8601(v));
-    let updated = front.iter().find(|(k, _)| k == "updated").and_then(|(_, v)| parse_iso8601(v));
+    let created = front
+        .iter()
+        .find(|(k, _)| k == "created")
+        .and_then(|(_, v)| parse_iso8601(v));
+    let updated = front
+        .iter()
+        .find(|(k, _)| k == "updated")
+        .and_then(|(_, v)| parse_iso8601(v));
     // Fall back to the file's own mtime rather than "now", so an import
     // doesn't flatten every note to the same timestamp and destroy sort order.
     let mtime = file_mtime_millis(path).unwrap_or_else(crate::model::now_millis);
@@ -172,7 +255,7 @@ pub fn parse(text: &str, path: &Path, root: &Path) -> Option<Note> {
     let folder = rel
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.to_string_lossy().replace('/', " / "));
+        .and_then(|p| normalize_folder_name(&p.to_string_lossy()));
 
     // Upstream writes `labels:`; the Obsidian export writes `tags:`.
     let labels = front
@@ -191,21 +274,23 @@ pub fn parse(text: &str, path: &Path, root: &Path) -> Option<Note> {
 
     // Two dialects: upstream's mirror writes `archived: <epoch ms>`, the
     // Obsidian/Keep export writes `archived: true`. Accept both.
-    let archived_at = front.iter().find(|(k, _)| k == "archived").and_then(|(_, v)| {
-        if v == "true" {
-            Some(updated.or(created).unwrap_or_else(crate::model::now_millis))
-        } else {
-            v.parse::<i64>().ok().filter(|ms| *ms > 0)
-        }
-    });
+    let archived_at = front
+        .iter()
+        .find(|(k, _)| k == "archived")
+        .and_then(|(_, v)| {
+            if v == "true" {
+                Some(updated.or(created).unwrap_or_else(crate::model::now_millis))
+            } else {
+                v.parse::<i64>().ok().filter(|ms| *ms > 0)
+            }
+        });
 
     // Upstream also records the folder in frontmatter; it wins over the
     // directory, since a mirror can be read outside its directory layout.
     let folder_from_front = front
         .iter()
         .find(|(k, _)| k == "folder")
-        .map(|(_, v)| v.clone())
-        .filter(|v| !v.is_empty());
+        .and_then(|(_, v)| normalize_folder_name(v));
 
     // `type: checklist` is authoritative — upstream writes it precisely so the
     // "every line is a task" heuristic isn't needed.
@@ -288,6 +373,32 @@ fn unquote(v: &str) -> String {
         .to_string()
 }
 
+/// The desktop/Android wire format supports one folder level. Flatten nested
+/// Obsidian paths with a visible safe separator instead of leaving `/` in
+/// `folderName` while the filesystem sanitizer silently removes it.
+fn normalize_folder_name(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = raw
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" — "))
+}
+
+fn folder_components(folder: &str) -> Vec<String> {
+    folder
+        .split(" — ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn contains_label(labels: &[String], candidate: &str) -> bool {
+    let candidate = candidate.to_lowercase();
+    labels.iter().any(|label| label.to_lowercase() == candidate)
+}
+
 /// Labels appear either inline (`labels: [a, b]` / `tags: [a, b]`) or as a
 /// YAML list on the following lines. `key` is whichever spelling was matched.
 fn parse_tags(inline: &str, full_text: &str, key: &str) -> Vec<String> {
@@ -331,7 +442,9 @@ fn strip_redundant_heading(body: &str, title: &str) -> String {
         return body.to_string();
     };
     if first_line.strip_prefix("# ").map(str::trim) == Some(title) {
-        return trimmed[first_line.len()..].trim_start_matches('\n').to_string();
+        return trimmed[first_line.len()..]
+            .trim_start_matches('\n')
+            .to_string();
     }
     body.to_string()
 }
@@ -343,22 +456,36 @@ fn parse_checklist(body: &str) -> Option<Vec<ChecklistItem>> {
     if lines.is_empty() {
         return None;
     }
-    let mut items = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
+    let mut items: Vec<ChecklistItem> = Vec::new();
+    for line in &lines {
         let indent = line.len() - line.trim_start().len();
         let t = line.trim_start();
-        let rest = t
+        let parsed = t
             .strip_prefix("- [")
             .or_else(|| t.strip_prefix("* ["))
-            .or_else(|| t.strip_prefix("["))?;
+            .or_else(|| t.strip_prefix("["));
+        let Some(rest) = parsed else {
+            // An indented non-task line right after an item is a markdown list
+            // continuation — the rest of a multiline item (what `to_markdown`
+            // writes). An unindented one is prose, so this isn't a checklist.
+            if indent > 0 {
+                if let Some(last) = items.last_mut() {
+                    last.text.push('\n');
+                    last.text.push_str(t.trim_end());
+                    continue;
+                }
+            }
+            return None;
+        };
         let (mark, tail) = rest.split_at(1);
         let text = tail.strip_prefix("] ").or_else(|| tail.strip_prefix("]"))?;
+        let order = items.len() as i32;
         items.push(ChecklistItem {
             id: crate::model::new_uuid(),
             text: text.trim().to_string(),
             is_checked: mark.eq_ignore_ascii_case("x"),
-            order: index as i32,
-            original_order: index as i32,
+            order,
+            original_order: order,
             created_at: crate::model::now_millis(),
             indentation_level: (indent / 2) as i32,
         });
@@ -411,7 +538,12 @@ mod tests {
     const KEEP_NOTE: &str = "---\ntitle: \"Youtube Videos\"\ncreated: \"2025-04-18T06:08:01.820Z\"\nupdated: \"2025-04-18T12:36:51.339Z\"\narchived: true\npinned: false\ntags:\n  - \"google-keep\"\n  - \"Fun\"\nsource: \"Google Keep\"\n---\nhttps://example.com/one\nhttps://example.com/two\n";
 
     fn parse_str(text: &str, rel: &str) -> Note {
-        parse(text, &PathBuf::from("/vault").join(rel), Path::new("/vault")).unwrap()
+        parse(
+            text,
+            &PathBuf::from("/vault").join(rel),
+            Path::new("/vault"),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -440,7 +572,16 @@ mod tests {
             Some(&["google-keep".to_string(), "Fun".to_string()][..])
         );
         assert!(note.content.starts_with("https://example.com/one"));
-        assert_eq!(note.created_at, parse_iso8601("2025-04-18T06:08:01.820Z").unwrap());
+        assert_eq!(
+            note.created_at,
+            parse_iso8601("2025-04-18T06:08:01.820Z").unwrap()
+        );
+    }
+
+    #[test]
+    fn nested_obsidian_paths_are_flattened_consistently() {
+        let note = parse_str("body", "School/Projects/Plan.md");
+        assert_eq!(note.folder_name.as_deref(), Some("School — Projects"));
     }
 
     #[test]
@@ -488,22 +629,35 @@ mod tests {
     fn scans_the_fixture_vault() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vault");
         let report = scan_vault(&root).unwrap();
-        assert!(report.skipped.is_empty(), "unexpected skips: {:?}", report.skipped);
+        assert!(
+            report.skipped.is_empty(),
+            "unexpected skips: {:?}",
+            report.skipped
+        );
 
         let titles: Vec<&str> = report.imported.iter().map(|n| n.title.as_str()).collect();
         assert_eq!(titles.len(), 5, "got {titles:?}");
         for skipped in ["README", "Deleted Note", "app"] {
-            assert!(!titles.contains(&skipped), "{skipped} should not be imported");
+            assert!(
+                !titles.contains(&skipped),
+                "{skipped} should not be imported"
+            );
         }
 
         let by = |t: &str| report.imported.iter().find(|n| n.title == t).unwrap();
-        assert_eq!(by("Youtube Videos").folder_name.as_deref(), Some("Σχολείο 🚸"));
+        assert_eq!(
+            by("Youtube Videos").folder_name.as_deref(),
+            Some("Σχολείο 🚸")
+        );
         assert!(by("Youtube Videos").is_archived());
         assert!(by("Pinned Note").is_pinned);
         assert_eq!(by("Shopping").note_type, NoteType::CHECKLIST);
         assert_eq!(by("Shopping").checklist_items.as_ref().unwrap().len(), 3);
         assert!(by("Loose Note").folder_name.is_some());
-        assert_eq!(by("Upstream Mirror").id, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(
+            by("Upstream Mirror").id,
+            "11111111-2222-3333-4444-555555555555"
+        );
         // Top-level notes belong to no folder.
         assert_eq!(by("Upstream Mirror").folder_name, None);
     }
@@ -538,7 +692,10 @@ mod tests {
         assert_eq!(back.color, original.color, "colour lost");
         assert_eq!(back.is_pinned, original.is_pinned, "pin lost");
         assert_eq!(back.folder_name, original.folder_name, "folder lost");
-        assert_eq!(back.archived_at, original.archived_at, "archive timestamp lost");
+        assert_eq!(
+            back.archived_at, original.archived_at,
+            "archive timestamp lost"
+        );
         assert_eq!(back.labels, original.labels, "labels lost");
     }
 
@@ -548,8 +705,17 @@ mod tests {
             title: "Shopping".into(),
             note_type: NoteType::CHECKLIST,
             checklist_items: Some(vec![
-                ChecklistItem { text: "milk".into(), order: 0, ..blank_item() },
-                ChecklistItem { text: "bread".into(), is_checked: true, order: 1, ..blank_item() },
+                ChecklistItem {
+                    text: "milk".into(),
+                    order: 0,
+                    ..blank_item()
+                },
+                ChecklistItem {
+                    text: "bread".into(),
+                    is_checked: true,
+                    order: 1,
+                    ..blank_item()
+                },
             ]),
             ..Default::default()
         };
@@ -563,6 +729,50 @@ mod tests {
         assert!(items[1].is_checked);
     }
 
+    /// A multiline item writes indented continuation lines to the mirror and
+    /// folds back into ONE item with the full text — the sync-critical
+    /// property of multiline checklist items.
+    #[test]
+    fn a_multiline_item_round_trips_as_one_item() {
+        let original = Note {
+            title: "Recipe".into(),
+            note_type: NoteType::CHECKLIST,
+            checklist_items: Some(vec![
+                ChecklistItem {
+                    text: "ζύμη:\n500γρ αλεύρι\nνερό χλιαρό".into(),
+                    order: 0,
+                    ..blank_item()
+                },
+                ChecklistItem {
+                    text: "φούρνος στους 220".into(),
+                    is_checked: true,
+                    order: 1,
+                    ..blank_item()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let md = original.to_markdown();
+        assert!(md.contains("- [ ] ζύμη:\n  500γρ αλεύρι\n  νερό χλιαρό"));
+
+        let back = parse_str(&md, "Recipe.md");
+        assert_eq!(back.note_type, NoteType::CHECKLIST);
+        let items = back.checklist_items.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "ζύμη:\n500γρ αλεύρι\nνερό χλιαρό");
+        assert_eq!(items[1].text, "φούρνος στους 220");
+        assert!(items[1].is_checked);
+    }
+
+    /// An unindented non-task line still disqualifies the body from being a
+    /// checklist — continuations are only ever indented.
+    #[test]
+    fn unindented_prose_still_blocks_checklist_conversion() {
+        let md = "---\ntitle: \"Plan\"\n---\n- [ ] a task\nplain prose\n";
+        assert_eq!(parse_str(md, "Plan.md").note_type, NoteType::TEXT);
+    }
+
     /// `type: checklist` is authoritative, so an empty checklist stays one
     /// instead of degrading into a text note.
     #[test]
@@ -573,7 +783,10 @@ mod tests {
             checklist_items: Some(Vec::new()),
             ..Default::default()
         };
-        assert_eq!(parse_str(&original.to_markdown(), "Empty.md").note_type, NoteType::CHECKLIST);
+        assert_eq!(
+            parse_str(&original.to_markdown(), "Empty.md").note_type,
+            NoteType::CHECKLIST
+        );
     }
 
     fn blank_item() -> ChecklistItem {
@@ -602,16 +815,25 @@ mod commit_tests {
     use crate::store::Store;
 
     fn store() -> Store {
-        Store::new(std::env::temp_dir().join(format!("sn-imp-{}", crate::model::new_uuid()))).unwrap()
+        Store::new(std::env::temp_dir().join(format!("sn-imp-{}", crate::model::new_uuid())))
+            .unwrap()
     }
     fn note(id: &str, updated: i64) -> Note {
-        Note { id: id.into(), title: format!("n{id}"), updated_at: updated, ..Default::default() }
+        Note {
+            id: id.into(),
+            title: format!("n{id}"),
+            updated_at: updated,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn adds_new_notes() {
         let s = store();
-        let report = ImportReport { imported: vec![note("a", 100), note("b", 100)], skipped: vec![] };
+        let report = ImportReport {
+            imported: vec![note("a", 100), note("b", 100)],
+            skipped: vec![],
+        };
         assert_eq!(report.commit(&s, &[]), (2, 0, 0));
         assert_eq!(s.load_all().unwrap().len(), 2);
     }
@@ -621,7 +843,10 @@ mod commit_tests {
         let s = store();
         let local = note("a", 100);
         s.save(&local).unwrap();
-        let report = ImportReport { imported: vec![note("a", 200)], skipped: vec![] };
+        let report = ImportReport {
+            imported: vec![note("a", 200)],
+            skipped: vec![],
+        };
         assert_eq!(report.commit(&s, &[local]), (0, 1, 0));
     }
 
@@ -630,15 +855,68 @@ mod commit_tests {
         let s = store();
         let local = note("a", 300);
         s.save(&local).unwrap();
-        let report = ImportReport { imported: vec![note("a", 100)], skipped: vec![] };
+        let report = ImportReport {
+            imported: vec![note("a", 100)],
+            skipped: vec![],
+        };
         // Nothing changes: the local copy is fresher.
         assert_eq!(report.commit(&s, &[local]), (0, 0, 0));
     }
 
     #[test]
+    fn explicit_reorganization_changes_only_organization_on_a_newer_local_note() {
+        let s = store();
+        let mut local = note("a", 300);
+        local.title = "newer local title".into();
+        local.content = "newer local text".into();
+        local.folder_name = Some("Old folder".into());
+        s.save(&local).unwrap();
+
+        let mut imported = note("a", 100);
+        imported.title = "stale imported title".into();
+        imported.content = "stale imported text".into();
+        imported.folder_name = None;
+        imported.labels = Some(vec!["Obsidian".into()]);
+        let report = ImportReport {
+            imported: vec![imported],
+            skipped: vec![],
+        };
+
+        assert_eq!(report.commit_reorganized(&s, &[local], true), (0, 1, 0));
+        let saved = s.load_all().unwrap().pop().unwrap();
+        assert_eq!(saved.title, "newer local title");
+        assert_eq!(saved.content, "newer local text");
+        assert_eq!(saved.folder_name, None);
+        assert_eq!(saved.labels, Some(vec!["Obsidian".into()]));
+    }
+
+    #[test]
+    fn as_is_still_refuses_to_clobber_a_newer_local_note() {
+        let s = store();
+        let mut local = note("a", 300);
+        local.folder_name = Some("Local".into());
+        s.save(&local).unwrap();
+        let mut imported = note("a", 100);
+        imported.folder_name = Some("Import".into());
+        let report = ImportReport {
+            imported: vec![imported],
+            skipped: vec![],
+        };
+
+        assert_eq!(report.commit_reorganized(&s, &[local], false), (0, 0, 0));
+        assert_eq!(
+            s.load_all().unwrap()[0].folder_name.as_deref(),
+            Some("Local")
+        );
+    }
+
+    #[test]
     fn reimport_is_idempotent() {
         let s = store();
-        let report = ImportReport { imported: vec![note("a", 100)], skipped: vec![] };
+        let report = ImportReport {
+            imported: vec![note("a", 100)],
+            skipped: vec![],
+        };
         report.commit(&s, &[]);
         let existing = s.load_all().unwrap();
         // Same export again, same timestamps → no-op, not a duplicate.
@@ -661,7 +939,10 @@ mod organize_tests {
 
     #[test]
     fn tags_mode_folds_folder_into_labels() {
-        let mut r = ImportReport { imported: vec![note(Some("Work"), &["urgent"])], skipped: vec![] };
+        let mut r = ImportReport {
+            imported: vec![note(Some("Work"), &["urgent"])],
+            skipped: vec![],
+        };
         r.reorganize(OrganizeMode::Tags);
         let n = &r.imported[0];
         assert_eq!(n.folder_name, None);
@@ -670,22 +951,48 @@ mod organize_tests {
     }
 
     #[test]
+    fn tags_mode_turns_each_nested_folder_level_into_a_tag() {
+        let mut r = ImportReport {
+            imported: vec![note(Some("School — Projects"), &["school"])],
+            skipped: vec![],
+        };
+        r.reorganize(OrganizeMode::Tags);
+        let n = &r.imported[0];
+        assert_eq!(n.folder_name, None);
+        assert_eq!(
+            n.labels.as_deref(),
+            Some(&["school".into(), "Projects".into()][..])
+        );
+    }
+
+    #[test]
     fn folders_mode_promotes_first_label() {
-        let mut r = ImportReport { imported: vec![note(None, &["Recipes", "food"])], skipped: vec![] };
+        let mut r = ImportReport {
+            imported: vec![note(None, &["Recipes", "food"])],
+            skipped: vec![],
+        };
         r.reorganize(OrganizeMode::Folders);
         assert_eq!(r.imported[0].folder_name.as_deref(), Some("Recipes"));
+        assert_eq!(r.imported[0].labels, None);
     }
 
     #[test]
     fn folders_mode_keeps_existing_folder() {
-        let mut r = ImportReport { imported: vec![note(Some("Keep"), &["ignored"])], skipped: vec![] };
+        let mut r = ImportReport {
+            imported: vec![note(Some("Keep"), &["ignored"])],
+            skipped: vec![],
+        };
         r.reorganize(OrganizeMode::Folders);
         assert_eq!(r.imported[0].folder_name.as_deref(), Some("Keep"));
+        assert_eq!(r.imported[0].labels, None);
     }
 
     #[test]
     fn as_is_changes_nothing() {
-        let mut r = ImportReport { imported: vec![note(Some("Work"), &["a"])], skipped: vec![] };
+        let mut r = ImportReport {
+            imported: vec![note(Some("Work"), &["a"])],
+            skipped: vec![],
+        };
         r.reorganize(OrganizeMode::AsIs);
         assert_eq!(r.imported[0].folder_name.as_deref(), Some("Work"));
     }

@@ -26,7 +26,7 @@ pub enum SyncStatus {
     CONFLICT,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChecklistItem {
     #[serde(default = "new_uuid")]
     pub id: String,
@@ -44,7 +44,7 @@ pub struct ChecklistItem {
     pub indentation_level: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     #[serde(default = "new_uuid")]
     pub id: String,
@@ -62,7 +62,11 @@ pub struct Note {
     pub sync_status: SyncStatus,
     #[serde(default, rename = "noteType")]
     pub note_type: NoteType,
-    #[serde(default, rename = "checklistItems", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "checklistItems",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub checklist_items: Option<Vec<ChecklistItem>>,
     #[serde(
         default,
@@ -70,7 +74,11 @@ pub struct Note {
         skip_serializing_if = "Option::is_none"
     )]
     pub checklist_sort_option: Option<String>,
-    #[serde(default, rename = "importedAt", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "importedAt",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub imported_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
@@ -78,11 +86,19 @@ pub struct Note {
     pub color: Option<String>,
     #[serde(default, rename = "isPinned")]
     pub is_pinned: bool,
-    #[serde(default, rename = "folderName", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "folderName",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub folder_name: Option<String>,
     #[serde(default, rename = "trashedAt", skip_serializing_if = "Option::is_none")]
     pub trashed_at: Option<i64>,
-    #[serde(default, rename = "archivedAt", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "archivedAt",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub archived_at: Option<i64>,
 
     /// Anything the Android app wrote that this build does not model yet.
@@ -112,6 +128,35 @@ impl Default for Note {
             archived_at: None,
             extra: BTreeMap::new(),
         }
+    }
+}
+
+/// One-time checklist re-sort, mirroring the Android app's
+/// `sortChecklistItems`: the chosen order is written back into `order` AND
+/// `originalOrder` (indices 0..n), so the result becomes the new manual
+/// baseline that both apps display. `option` takes the upstream enum names
+/// ("MANUAL", "ALPHABETICAL_ASC", "ALPHABETICAL_DESC", "UNCHECKED_FIRST",
+/// "CHECKED_FIRST", "CREATION_DATE", "CREATION_DATE_DESC"); unknown strings
+/// fall back to MANUAL. All sorts are stable over the current display order.
+pub fn sort_checklist(items: &mut [ChecklistItem], option: &str) {
+    items.sort_by_key(|i| i.order);
+    match option {
+        "ALPHABETICAL_ASC" => items.sort_by_key(|i| i.text.to_lowercase()),
+        "ALPHABETICAL_DESC" => {
+            items.sort_by_key(|i| std::cmp::Reverse(i.text.to_lowercase()))
+        }
+        "CHECKED_FIRST" => items.sort_by_key(|i| !i.is_checked),
+        // Upstream sorts each checked-partition by creation time.
+        "CREATION_DATE" => items.sort_by_key(|i| (i.is_checked, i.created_at)),
+        "CREATION_DATE_DESC" => {
+            items.sort_by_key(|i| (i.is_checked, std::cmp::Reverse(i.created_at)))
+        }
+        // MANUAL and UNCHECKED_FIRST both mean "unchecked first, keep order".
+        _ => items.sort_by_key(|i| i.is_checked),
+    }
+    for (index, item) in items.iter_mut().enumerate() {
+        item.order = index as i32;
+        item.original_order = index as i32;
     }
 }
 
@@ -147,9 +192,7 @@ impl Note {
                 let shown: Vec<String> = sorted
                     .iter()
                     .take(3)
-                    .map(|i| {
-                        format!("{} {}", if i.is_checked { "☑" } else { "☐" }, i.text.trim())
-                    })
+                    .map(|i| format!("{} {}", if i.is_checked { "☑" } else { "☐" }, i.text.trim()))
                     .collect();
                 let mut out = shown.join("\n");
                 if sorted.len() > 3 {
@@ -227,7 +270,14 @@ impl Note {
                 sorted.sort_by_key(|i| i.order);
                 sorted
                     .iter()
-                    .map(|i| format!("- [{}] {}", if i.is_checked { "x" } else { " " }, i.text))
+                    .map(|i| {
+                        // A multiline item writes its extra lines as indented
+                        // markdown list continuations, which the importer folds
+                        // back into one item. Single-line items stay
+                        // byte-compatible with upstream.
+                        let text = i.text.replace('\n', "\n  ");
+                        format!("- [{}] {}", if i.is_checked { "x" } else { " " }, text)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n")
             }
@@ -256,7 +306,9 @@ impl Note {
                 // A small allow-list of punctuation, plus any alphanumeric in
                 // any language. Everything else — emoji, symbols, the illegal
                 // path set — is dropped.
-                c.is_alphanumeric() || c.is_whitespace() || matches!(c, '-' | '_' | '.' | ',' | '(' | ')')
+                c.is_alphanumeric()
+                    || c.is_whitespace()
+                    || matches!(c, '-' | '_' | '.' | ',' | '(' | ')')
             })
             .collect();
         let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -352,6 +404,65 @@ pub fn iso8601(millis: i64) -> String {
 mod tests {
     use super::*;
 
+    fn item(text: &str, checked: bool, order: i32, created: i64) -> ChecklistItem {
+        ChecklistItem {
+            id: new_uuid(),
+            text: text.into(),
+            is_checked: checked,
+            order,
+            original_order: order,
+            created_at: created,
+            indentation_level: 0,
+        }
+    }
+    fn texts(items: &[ChecklistItem]) -> Vec<&str> {
+        items.iter().map(|i| i.text.as_str()).collect()
+    }
+
+    #[test]
+    fn checklist_sort_alphabetical_interleaves_and_rebaselines_order() {
+        let mut items = vec![
+            item("βήτα", true, 0, 30),
+            item("αλφα", false, 1, 10),
+            item("Γάμμα", false, 2, 20),
+        ];
+        sort_checklist(&mut items, "ALPHABETICAL_ASC");
+        assert_eq!(texts(&items), ["αλφα", "βήτα", "Γάμμα"]);
+        // The sort becomes the new manual baseline, like on Android.
+        assert_eq!(
+            items.iter().map(|i| (i.order, i.original_order)).collect::<Vec<_>>(),
+            [(0, 0), (1, 1), (2, 2)]
+        );
+    }
+
+    #[test]
+    fn checklist_sort_unchecked_first_is_stable_over_manual_order() {
+        let mut items = vec![
+            item("done-late", true, 3, 0),
+            item("b", false, 2, 0),
+            item("a", false, 1, 0),
+            item("done-early", true, 0, 0),
+        ];
+        sort_checklist(&mut items, "UNCHECKED_FIRST");
+        assert_eq!(texts(&items), ["a", "b", "done-early", "done-late"]);
+        sort_checklist(&mut items, "CHECKED_FIRST");
+        assert_eq!(texts(&items), ["done-early", "done-late", "a", "b"]);
+    }
+
+    #[test]
+    fn checklist_sort_by_creation_keeps_checked_below() {
+        let mut items = vec![
+            item("new", false, 0, 200),
+            item("old", false, 1, 100),
+            item("done-new", true, 2, 400),
+            item("done-old", true, 3, 300),
+        ];
+        sort_checklist(&mut items, "CREATION_DATE");
+        assert_eq!(texts(&items), ["old", "new", "done-old", "done-new"]);
+        sort_checklist(&mut items, "CREATION_DATE_DESC");
+        assert_eq!(texts(&items), ["new", "old", "done-new", "done-old"]);
+    }
+
     #[test]
     fn iso8601_matches_known_timestamps() {
         assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
@@ -368,7 +479,13 @@ mod tests {
 
     #[test]
     fn filename_sanitisation_matches_upstream_examples() {
-        let mk = |t: &str| Note { title: t.into(), ..Default::default() }.markdown_filename();
+        let mk = |t: &str| {
+            Note {
+                title: t.into(),
+                ..Default::default()
+            }
+            .markdown_filename()
+        };
         assert_eq!(mk("My Shopping List 🛒"), "My_Shopping_List.md");
         assert_eq!(mk("Meeting Notes 2026"), "Meeting_Notes_2026.md");
         assert_eq!(mk("To-Do: Project"), "To-Do_Project.md");

@@ -5,15 +5,31 @@
 use rand::seq::IndexedRandom;
 
 const ADJECTIVES: &[&str] = &[
-    "happy", "angry", "sleepy", "brave", "clever", "gentle", "jolly", "lucky",
-    "mighty", "silent", "swift", "witty", "calm", "bold", "shiny", "cosmic",
-    "fuzzy", "sunny", "breezy", "quiet",
+    "happy", "angry", "sleepy", "brave", "clever", "gentle", "jolly", "lucky", "mighty", "silent",
+    "swift", "witty", "calm", "bold", "shiny", "cosmic", "fuzzy", "sunny", "breezy", "quiet",
 ];
 
 const NOUNS: &[&str] = &[
-    "watermelon", "banana", "otter", "panda", "falcon", "cactus", "walnut",
-    "dolphin", "maple", "comet", "pepper", "lantern", "pebble", "willow",
-    "raccoon", "acorn", "meadow", "harbor", "cricket", "sparrow",
+    "watermelon",
+    "banana",
+    "otter",
+    "panda",
+    "falcon",
+    "cactus",
+    "walnut",
+    "dolphin",
+    "maple",
+    "comet",
+    "pepper",
+    "lantern",
+    "pebble",
+    "willow",
+    "raccoon",
+    "acorn",
+    "meadow",
+    "harbor",
+    "cricket",
+    "sparrow",
 ];
 
 /// e.g. `"happy-watermelon"`. Used as the WebDAV username so the phone side
@@ -48,6 +64,35 @@ fn port_is_free(port: u16) -> bool {
     std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
 }
 
+/// Identifier of the network this machine is currently on — the active
+/// NetworkManager connection name (usually the Wi-Fi SSID), falling back to
+/// `iwgetid`. `None` when neither tool answers (offline, or neither
+/// installed). Used to key the per-network server profiles.
+pub fn current_network() -> Option<String> {
+    let from_nmcli = std::process::Command::new("nmcli")
+        .args(["-t", "-f", "NAME,TYPE", "connection", "show", "--active"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| !l.ends_with(":loopback"))
+                .filter_map(|l| l.rsplit_once(':').map(|(name, _)| name.to_string()))
+                .next()
+        });
+    from_nmcli
+        .or_else(|| {
+            std::process::Command::new("iwgetid")
+                .arg("-r")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,7 +109,10 @@ mod tests {
     fn password_has_the_requested_length_and_no_lookalikes() {
         let pw = random_password(16);
         assert_eq!(pw.chars().count(), 16);
-        assert!(!pw.contains(['0', 'O', '1', 'l', 'I']), "contains a look-alike: {pw}");
+        assert!(
+            !pw.contains(['0', 'O', '1', 'l', 'I']),
+            "contains a look-alike: {pw}"
+        );
     }
 
     #[test]

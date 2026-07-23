@@ -41,7 +41,8 @@ impl ServerHandle {
         }
         self.running.store(false, Ordering::SeqCst);
         // Give in-flight requests a moment to drain before tearing the runtime down.
-        self.runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+        self.runtime
+            .shutdown_timeout(std::time::Duration::from_secs(2));
     }
 }
 
@@ -93,7 +94,11 @@ pub fn start(config: ServerConfig) -> Result<ServerHandle> {
         running_task.store(false, Ordering::SeqCst);
     });
 
-    Ok(ServerHandle { shutdown: Some(tx), runtime, running })
+    Ok(ServerHandle {
+        shutdown: Some(tx),
+        runtime,
+        running,
+    })
 }
 
 type Body = dav_server::body::Body;
@@ -178,14 +183,20 @@ mod tests {
     fn accepts_matching_basic_credentials() {
         let expected = ("noteuser".to_string(), "s3cret".to_string());
         let encoded = base64::engine::general_purpose::STANDARD.encode("noteuser:s3cret");
-        assert!(authorized(&req(Some(&format!("Basic {encoded}"))), &expected));
+        assert!(authorized(
+            &req(Some(&format!("Basic {encoded}"))),
+            &expected
+        ));
     }
 
     #[test]
     fn rejects_wrong_password_and_missing_header() {
         let expected = ("noteuser".to_string(), "s3cret".to_string());
         let encoded = base64::engine::general_purpose::STANDARD.encode("noteuser:wrong");
-        assert!(!authorized(&req(Some(&format!("Basic {encoded}"))), &expected));
+        assert!(!authorized(
+            &req(Some(&format!("Basic {encoded}"))),
+            &expected
+        ));
         assert!(!authorized(&req(None), &expected));
     }
 
@@ -193,6 +204,9 @@ mod tests {
     fn rejects_password_containing_a_colon_only_when_wrong() {
         let expected = ("u".to_string(), "a:b".to_string());
         let encoded = base64::engine::general_purpose::STANDARD.encode("u:a:b");
-        assert!(authorized(&req(Some(&format!("Basic {encoded}"))), &expected));
+        assert!(authorized(
+            &req(Some(&format!("Basic {encoded}"))),
+            &expected
+        ));
     }
 }

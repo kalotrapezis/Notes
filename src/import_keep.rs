@@ -80,8 +80,7 @@ struct KeepAttachment {
 /// Reads a Takeout archive without writing anything, so an import can be
 /// previewed before it touches the store.
 pub fn scan_zip(path: &Path) -> Result<ImportReport> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut archive = zip::ZipArchive::new(file).context("reading zip")?;
 
     let mut report = ImportReport::default();
@@ -108,7 +107,9 @@ pub fn scan_zip(path: &Path) -> Result<ImportReport> {
         }
     }
 
-    report.imported.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    report
+        .imported
+        .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     Ok(report)
 }
 
@@ -186,8 +187,10 @@ fn convert(keep: KeepNote, entry_name: &str) -> Note {
         );
     }
     if !keep.annotations.is_empty() {
-        note.extra
-            .insert("keepAnnotations".into(), serde_json::json!(keep.annotations));
+        note.extra.insert(
+            "keepAnnotations".into(),
+            serde_json::json!(keep.annotations),
+        );
     }
 
     note
@@ -246,7 +249,10 @@ mod tests {
         assert!(n.is_pinned);
         assert!(!n.is_archived());
         assert_eq!(n.color.as_deref(), Some("#F28B82"));
-        assert_eq!(n.labels.as_deref(), Some(&["work".into(), "urgent".into()][..]));
+        assert_eq!(
+            n.labels.as_deref(),
+            Some(&["work".into(), "urgent".into()][..])
+        );
         // microseconds -> milliseconds
         assert_eq!(n.created_at, 1_700_000_000_000);
         assert_eq!(n.updated_at, 1_700_000_001_000);
@@ -333,8 +339,16 @@ mod tests {
             .filter(|n| n.note_type == NoteType::CHECKLIST)
             .count();
         let coloured = report.imported.iter().filter(|n| n.color.is_some()).count();
-        let labelled = report.imported.iter().filter(|n| n.labels.is_some()).count();
-        let untitled = report.imported.iter().filter(|n| n.title.trim().is_empty()).count();
+        let labelled = report
+            .imported
+            .iter()
+            .filter(|n| n.labels.is_some())
+            .count();
+        let untitled = report
+            .imported
+            .iter()
+            .filter(|n| n.title.trim().is_empty())
+            .count();
         let bad_dates = report
             .imported
             .iter()
@@ -346,9 +360,18 @@ mod tests {
         println!("checklists    {checklists}");
         println!("coloured      {coloured}");
         println!("labelled      {labelled}");
-        println!("pinned        {}", report.imported.iter().filter(|n| n.is_pinned).count());
-        println!("archived      {}", report.imported.iter().filter(|n| n.is_archived()).count());
-        println!("trashed       {}", report.imported.iter().filter(|n| n.is_trashed()).count());
+        println!(
+            "pinned        {}",
+            report.imported.iter().filter(|n| n.is_pinned).count()
+        );
+        println!(
+            "archived      {}",
+            report.imported.iter().filter(|n| n.is_archived()).count()
+        );
+        println!(
+            "trashed       {}",
+            report.imported.iter().filter(|n| n.is_trashed()).count()
+        );
         println!("untitled      {untitled}");
         println!("attachments   {}", attachment_count(&report));
         println!("bad dates     {bad_dates}");

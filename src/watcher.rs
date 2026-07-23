@@ -46,6 +46,13 @@ impl DirtyFlag {
     pub fn take(&self) -> bool {
         self.0.swap(false, Ordering::SeqCst)
     }
+
+    /// Reads the pending state without consuming it. A change seen during the
+    /// self-write echo window must remain pending until that window expires;
+    /// consuming it immediately can drop a simultaneous phone sync forever.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// Decides whether a pending change should cause a reload.
@@ -118,6 +125,16 @@ mod tests {
         flag.set();
         assert!(flag.take(), "first drain sees the change");
         assert!(!flag.take(), "second drain is clean");
+    }
+
+    #[test]
+    fn inspecting_a_dirty_flag_does_not_consume_it() {
+        let flag = DirtyFlag::default();
+        flag.set();
+        assert!(flag.is_set());
+        assert!(flag.is_set());
+        assert!(flag.take());
+        assert!(!flag.is_set());
     }
 
     #[test]

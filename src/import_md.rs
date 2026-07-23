@@ -456,22 +456,36 @@ fn parse_checklist(body: &str) -> Option<Vec<ChecklistItem>> {
     if lines.is_empty() {
         return None;
     }
-    let mut items = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
+    let mut items: Vec<ChecklistItem> = Vec::new();
+    for line in &lines {
         let indent = line.len() - line.trim_start().len();
         let t = line.trim_start();
-        let rest = t
+        let parsed = t
             .strip_prefix("- [")
             .or_else(|| t.strip_prefix("* ["))
-            .or_else(|| t.strip_prefix("["))?;
+            .or_else(|| t.strip_prefix("["));
+        let Some(rest) = parsed else {
+            // An indented non-task line right after an item is a markdown list
+            // continuation — the rest of a multiline item (what `to_markdown`
+            // writes). An unindented one is prose, so this isn't a checklist.
+            if indent > 0 {
+                if let Some(last) = items.last_mut() {
+                    last.text.push('\n');
+                    last.text.push_str(t.trim_end());
+                    continue;
+                }
+            }
+            return None;
+        };
         let (mark, tail) = rest.split_at(1);
         let text = tail.strip_prefix("] ").or_else(|| tail.strip_prefix("]"))?;
+        let order = items.len() as i32;
         items.push(ChecklistItem {
             id: crate::model::new_uuid(),
             text: text.trim().to_string(),
             is_checked: mark.eq_ignore_ascii_case("x"),
-            order: index as i32,
-            original_order: index as i32,
+            order,
+            original_order: order,
             created_at: crate::model::now_millis(),
             indentation_level: (indent / 2) as i32,
         });
@@ -713,6 +727,50 @@ mod tests {
         assert_eq!(items[0].text, "milk");
         assert!(!items[0].is_checked);
         assert!(items[1].is_checked);
+    }
+
+    /// A multiline item writes indented continuation lines to the mirror and
+    /// folds back into ONE item with the full text — the sync-critical
+    /// property of multiline checklist items.
+    #[test]
+    fn a_multiline_item_round_trips_as_one_item() {
+        let original = Note {
+            title: "Recipe".into(),
+            note_type: NoteType::CHECKLIST,
+            checklist_items: Some(vec![
+                ChecklistItem {
+                    text: "ζύμη:\n500γρ αλεύρι\nνερό χλιαρό".into(),
+                    order: 0,
+                    ..blank_item()
+                },
+                ChecklistItem {
+                    text: "φούρνος στους 220".into(),
+                    is_checked: true,
+                    order: 1,
+                    ..blank_item()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let md = original.to_markdown();
+        assert!(md.contains("- [ ] ζύμη:\n  500γρ αλεύρι\n  νερό χλιαρό"));
+
+        let back = parse_str(&md, "Recipe.md");
+        assert_eq!(back.note_type, NoteType::CHECKLIST);
+        let items = back.checklist_items.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "ζύμη:\n500γρ αλεύρι\nνερό χλιαρό");
+        assert_eq!(items[1].text, "φούρνος στους 220");
+        assert!(items[1].is_checked);
+    }
+
+    /// An unindented non-task line still disqualifies the body from being a
+    /// checklist — continuations are only ever indented.
+    #[test]
+    fn unindented_prose_still_blocks_checklist_conversion() {
+        let md = "---\ntitle: \"Plan\"\n---\n- [ ] a task\nplain prose\n";
+        assert_eq!(parse_str(md, "Plan.md").note_type, NoteType::TEXT);
     }
 
     /// `type: checklist` is authoritative, so an empty checklist stays one

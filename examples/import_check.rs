@@ -6,12 +6,8 @@ use notes::store::Store;
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
-    let vault = args
-        .next()
-        .expect("usage: import_check <vault_dir> <data_dir>");
-    let data_dir = args
-        .next()
-        .expect("usage: import_check <vault_dir> <data_dir>");
+    let vault = args.next().expect("usage: import_check <vault_dir> <data_dir>");
+    let data_dir = args.next().expect("usage: import_check <vault_dir> <data_dir>");
 
     let store = Store::new(data_dir.into())?;
     let report = import_md::scan_vault(std::path::Path::new(&vault))?;
@@ -22,10 +18,6 @@ fn main() -> anyhow::Result<()> {
         report.imported.len()
     );
     let all = store.load_all()?;
-    println!(
-        "store now holds {} notes across {} folders",
-        all.len(),
-        store.folders()?.len()
-    );
+    println!("store now holds {} notes across {} folders", all.len(), store.folders()?.len());
     Ok(())
 }

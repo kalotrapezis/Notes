@@ -1,6 +1,6 @@
 [package]
 name = "notes"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 description = "GTK4 notes app for Linux that also hosts a WebDAV sync server"
 license = "AGPL-3.0-or-later"
@@ -8,7 +8,7 @@ repository = "https://github.com/kalotrapezis/Notes"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }
-# v1_5 gates adw::PreferencesDialog (Server & Sync settings); v1_7 adds
+# v1_5 gates adw::PreferencesDialog (Settings); v1_7 adds
 # adw::WrapBox, used for the wrapping Markdown formatting toolbar.
 adw = { package = "libadwaita", version = "0.7", features = ["v1_7"] }
 serde = { version = "1", features = ["derive"] }
@@ -35,6 +35,7 @@ priority = "optional"
 assets = [
     ["target/release/notes", "usr/bin/", "755"],
     ["data/dev.local.Notes.desktop", "usr/share/applications/", "644"],
+    ["data/dev.local.Notes.metainfo.xml", "usr/share/metainfo/", "644"],
     ["README.md", "usr/share/doc/notes/README", "644"],
 
     # App icon in the standard hicolor theme, so the desktop launcher/menu

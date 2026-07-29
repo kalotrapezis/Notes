@@ -59,6 +59,22 @@ Uses the `zip` v2 dep. Read-only over the vault.
 ### src/server.rs — embedded WebDAV (replaces upstream's Docker container)
 `start` binds before returning (port conflict → UI error); `authorized` = constant-time Basic auth; `local_urls` lists LAN addresses for the phone.
 
+### src/sync.rs — client mode: sync *to* a remote WebDAV vault
+| Item | Description |
+|---|---|
+| `plan` | Pure decision function: local + remote + tombstones → `Vec<Action>`. Last-write-wins on `updatedAt`; the deletion ledger beats even a newer local edit (matching Android — diverging makes zombies); a note that changed folder pushes to the new path and deletes the file it left behind. **The piece an Android port reimplements.** 8 tests, no I/O |
+| `Action` | `Pull` / `Push` / `DeleteLocal` / `DeleteRemote`, one note each |
+| `merge_tombstones`, `tombstone_ledger` | Union of both sides' `deletions.json`, earliest timestamp wins; rebuilt in the wire format the phone reads |
+| `remote_index` | Lists remote `notes/*.json` and reads each one's `updatedAt` — a file mtime is when it was *copied*, which would make the newer side lose |
+| `run_once` | Executes a plan; a failed action is collected into `Summary.failed`, never fatal |
+
+### src/webdav.rs — the transport half
+`Client::{list_json, get, put, delete}` over `ureq`, Basic auth, `MKCOL` for
+missing parent folders. Walks with `Depth: 1` — `infinity` is refused (403) by
+our own server and by Apache/nginx. `hrefs()` is a string scan, not an XML parse
+(`ponytail:` comment marks the ceiling); `percent_decode` keeps Greek folder
+names intact.
+
 ### src/naming.rs — automatic server setup helpers
 `friendly_name` ("happy-panda"), `random_password` (no look-alike chars), `find_available_port` (scans for a free one).
 

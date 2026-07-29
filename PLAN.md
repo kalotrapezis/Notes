@@ -177,6 +177,18 @@ publish). License already matches (repo AGPL-3.0 = Cargo.toml).
   tag boundaries, mode toggle. Rebuild the tags↔buffer bridge (was written then
   removed) from the converter. Do it carefully, not rushed.
 
+### Client mode — DONE (2026-07-29)
+The desktop can now sync *to* a remote WebDAV vault, not just host one.
+`sync::plan` is pure and tested; `webdav::Client` is the transport;
+`tests/sync_roundtrip.rs` runs the client against this app's own server — the
+same code the phone talks to — covering convergence, last-write-wins both ways,
+the zombie check across two runs, folders, and unknown-field round trips.
+Settings → Server → "Sync to another server" holds the URL/credentials, an
+interval (manual / 5 / 15 / 60 min) and a **Sync now** button. A launch pass runs
+quietly. Nothing refreshes the list explicitly: sync writes into the vault the
+filesystem watcher already watches. `cargo run --example serve -- <dir> <port>`
+serves a directory for testing without a second machine.
+
 ### Requested but not yet built
 - **Context menus as bottom sheets on small screens** — the 3-dot / folder-move
   menus are `gtk::Popover`s; on a phone they should be full-width bottom sheets.

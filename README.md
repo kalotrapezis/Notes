@@ -67,6 +67,14 @@ live in `~/.config/Notes/config.json`, which is written `0600` —
 the password is stored in plaintext there, so treat it like any other dotfile
 secret.
 
+## Syncing to another server (client mode)
+
+Settings → **Server** → *Sync to another server*: point this machine at a WebDAV
+vault hosted elsewhere (another PC running Notes, a NAS, a hosted DAV account).
+It uses the same rules the phone does — files over WebDAV, last-write-wins on
+`updatedAt`, shared `notes/deletions.json` — so a PC behaves like a second phone.
+Sync runs at launch, on the interval you pick, and on demand.
+
 ## Status
 
 Working: notes list, folders, pinning, archive, trash and permanent delete,

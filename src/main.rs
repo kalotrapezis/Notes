@@ -8,6 +8,8 @@ mod naming;
 mod richtext;
 mod server;
 mod store;
+mod sync;
+mod webdav;
 mod ui;
 mod watcher;
 
@@ -44,6 +46,10 @@ fn main() -> gtk::glib::ExitCode {
         // closure; the window owns it for the rest of the process.
         let watcher = ui::actions::start_watching(&state, &widgets);
         ui::actions::start_network_watch(&state, &widgets);
+        // Client mode, if a remote is configured: one quiet pass at launch so
+        // the vault is current before any editing, then on the chosen interval.
+        ui::actions::sync_now(&state, &widgets, true);
+        ui::actions::start_auto_sync(&state, &widgets);
         unsafe { window.set_data("notes-watcher", watcher) };
 
         window.present();

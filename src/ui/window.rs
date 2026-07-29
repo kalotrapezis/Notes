@@ -83,12 +83,20 @@ pub struct AppState {
     pub list_refresh_pending: bool,
     /// Multi-select mode: rows show checkboxes and clicks accumulate.
     pub selecting: bool,
+    /// A sync run is in flight; a second one would fight it over the same files.
+    pub syncing: bool,
+    /// When the last client-mode sync finished (epoch millis), `0` for never.
+    pub last_sync: i64,
+    /// Set by a click or key press on the sidebar (and by `refresh_sidebar`
+    /// before it reselects), so a `row-selected` that arrives without one can be
+    /// recognised as GTK moving the cursor on its own and ignored.
+    pub intent: bool,
     /// Note ids ticked in multi-select mode.
     pub checked: std::collections::BTreeSet<String>,
 }
 
 impl AppState {
-    fn active_target(&self) -> SidebarTarget {
+    pub fn active_target(&self) -> SidebarTarget {
         match self.filter {
             Filter::Notes => SidebarTarget::Notes,
             Filter::Pinned => SidebarTarget::Pinned,
@@ -434,6 +442,9 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
         rebuilding: false,
         list_refresh_pending: false,
         selecting: false,
+        syncing: false,
+        last_sync: 0,
+        intent: false,
         checked: std::collections::BTreeSet::new(),
     };
     state.reload();
@@ -799,7 +810,7 @@ pub fn build(app: &adw::Application) -> (adw::ApplicationWindow, Shared, Rc<Widg
              \n\
              <b>Keyboard</b>\n\
              • <b>Ctrl+N</b> — new note · <b>Ctrl+Shift+N</b> — new checklist\n\
-             • <b>Ctrl+F</b> — search · <b>Ctrl+S</b> — settings\n\
+             • <b>Ctrl+F</b> — search · <b>Ctrl+,</b> — settings\n\
              • <b>Ctrl+E</b> — bulk edit · <b>Ctrl+A</b> — archive/unarchive\n\
              • <b>Ctrl+Shift+C</b> — colour picker · <b>Delete</b> — trash\n\
              • While typing, use <b>Ctrl+Shift+E/A</b>; Ctrl+A and Delete keep editing text\n\
@@ -1244,6 +1255,9 @@ mod tests {
             rebuilding: false,
             list_refresh_pending: false,
             selecting: false,
+            syncing: false,
+            last_sync: 0,
+            intent: false,
             checked: std::collections::BTreeSet::new(),
         }
     }
@@ -1643,6 +1657,9 @@ mod tag_tests {
             rebuilding: false,
             list_refresh_pending: false,
             selecting: false,
+            syncing: false,
+            last_sync: 0,
+            intent: false,
             checked: std::collections::BTreeSet::new(),
         }
     }
@@ -1785,6 +1802,9 @@ mod bulk_tests {
             rebuilding: false,
             list_refresh_pending: false,
             selecting: false,
+            syncing: false,
+            last_sync: 0,
+            intent: false,
             checked: std::collections::BTreeSet::new(),
         }
     }
@@ -1990,6 +2010,9 @@ mod sort_tests {
             rebuilding: false,
             list_refresh_pending: false,
             selecting: false,
+            syncing: false,
+            last_sync: 0,
+            intent: false,
             checked: std::collections::BTreeSet::new(),
         };
         let visible = state.visible_notes();
@@ -2019,6 +2042,9 @@ mod move_tests {
             rebuilding: false,
             list_refresh_pending: false,
             selecting: false,
+            syncing: false,
+            last_sync: 0,
+            intent: false,
             checked: std::collections::BTreeSet::new(),
         }
     }

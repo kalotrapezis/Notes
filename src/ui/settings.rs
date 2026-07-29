@@ -2,6 +2,7 @@
 //! main menu.
 
 use super::window::{server_hint, Shared, Widgets};
+use crate::config::Config;
 use adw::prelude::*;
 use gtk::gio;
 use std::rc::Rc;
@@ -97,6 +98,14 @@ pub fn install_actions(app: &adw::Application, state: &Shared, widgets: &Rc<Widg
             None => super::actions::prompt_new_folder(&state, &widgets),
         });
         app.add_action(&action);
+    }
+}
+
+/// "Last synced 3 mins ago", or an invitation when it never has been.
+fn last_sync_subtitle(state: &Shared) -> String {
+    match state.borrow().last_sync {
+        0 => "Not synced yet".to_string(),
+        at => format!("Last synced {}", crate::model::relative_time(at)),
     }
 }
 
@@ -500,8 +509,105 @@ fn show_dialog(state: &Shared, widgets: &Rc<Widgets>) {
         .icon_name("folder-symbolic")
         .build();
 
+    // --- client mode ---
+    // The mirror image of the group above: instead of hosting a vault for the
+    // phone, this machine syncs to a vault hosted somewhere else. Same protocol,
+    // same last-write-wins rules — see `sync::plan`.
+    let remote_group = adw::PreferencesGroup::builder()
+        .title("Sync to another server")
+        .description(
+            "Point this machine at a WebDAV vault hosted elsewhere — another PC \
+             running Notes, a NAS, or a hosted account. Leave empty to only host \
+             your own.",
+        )
+        .build();
+
+    let remote_url_row = adw::EntryRow::builder()
+        .title("Server URL")
+        .text(&config.remote_url)
+        .build();
+    let remote_user_row = adw::EntryRow::builder()
+        .title("Username")
+        .text(&config.remote_username)
+        .build();
+    let remote_pass_row = adw::PasswordEntryRow::builder().title("Password").build();
+    remote_pass_row.set_text(&config.remote_password);
+
+    let interval_row = adw::ComboRow::builder()
+        .title("Sync automatically")
+        .model(&gtk::StringList::new(
+            &Config::SYNC_INTERVAL_OPTIONS
+                .iter()
+                .map(|(label, _)| *label)
+                .collect::<Vec<_>>(),
+        ))
+        .selected(config.sync_interval_index())
+        .build();
+
+    let sync_row = adw::ActionRow::builder()
+        .title("Sync now")
+        .subtitle(&last_sync_subtitle(state))
+        .build();
+    let sync_btn = gtk::Button::builder()
+        .label("Sync")
+        .valign(gtk::Align::Center)
+        .build();
+    sync_row.add_suffix(&sync_btn);
+
+    // Saving on every keystroke would be noise; save when the row loses focus,
+    // the same moment the value stops changing.
+    {
+        let outer_state = state.clone();
+        let (state, url, user, pass) = (
+            state.clone(),
+            remote_url_row.clone(),
+            remote_user_row.clone(),
+            remote_pass_row.clone(),
+        );
+        let save = move || {
+            let mut s = state.borrow_mut();
+            s.config.remote_url = url.text().trim().to_string();
+            s.config.remote_username = user.text().to_string();
+            s.config.remote_password = pass.text().to_string();
+            let _ = s.config.save();
+        };
+        let save = Rc::new(save);
+        for row in [
+            remote_url_row.clone().upcast::<gtk::Widget>(),
+            remote_user_row.clone().upcast(),
+            remote_pass_row.clone().upcast(),
+        ] {
+            let save = save.clone();
+            let controller = gtk::EventControllerFocus::new();
+            controller.connect_leave(move |_| save());
+            row.add_controller(controller);
+        }
+        let save_on_sync = save.clone();
+        let (state2, widgets2, sync_row2) = (outer_state.clone(), widgets.clone(), sync_row.clone());
+        sync_btn.connect_clicked(move |_| {
+            save_on_sync(); // whatever is typed is what we should sync against
+            super::actions::sync_now(&state2, &widgets2, false);
+            sync_row2.set_subtitle(&last_sync_subtitle(&state2));
+        });
+    }
+    {
+        let state = state.clone();
+        interval_row.connect_selected_notify(move |row| {
+            let mut s = state.borrow_mut();
+            s.config.sync_interval_minutes = Config::sync_interval_for(row.selected());
+            let _ = s.config.save();
+        });
+    }
+
+    remote_group.add(&remote_url_row);
+    remote_group.add(&remote_user_row);
+    remote_group.add(&remote_pass_row);
+    remote_group.add(&interval_row);
+    remote_group.add(&sync_row);
+
     page.add(&server_group);
     page.add(&profiles_group);
+    page.add(&remote_group);
     page.add(&status_group);
     storage_page.add(&storage_group);
     storage_page.add(&library_group);

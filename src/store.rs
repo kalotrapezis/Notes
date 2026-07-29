@@ -192,6 +192,32 @@ impl Store {
         Ok(())
     }
 
+    /// Removes a note's files without writing a tombstone — for a delete that
+    /// came *from* sync, where the ledger already holds the record. Using
+    /// [`Store::delete`] here would re-date the tombstone on every device that
+    /// applies it.
+    pub fn delete_synced(&self, id: &str) -> Result<()> {
+        self.write_stamp.touch();
+        self.remove_files_except(id, None, None)
+    }
+
+    /// The shared deletion ledger as raw JSON, or an empty one if absent.
+    pub fn deletions(&self) -> serde_json::Value {
+        fs::read_to_string(self.root.join("notes").join(DELETIONS_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({ "version": 1, "deletedNotes": [] }))
+    }
+
+    /// Overwrites the deletion ledger with a merged one.
+    pub fn write_deletions(&self, ledger: &serde_json::Value) -> Result<()> {
+        let path = self.root.join("notes").join(DELETIONS_FILE);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_atomic(&path, serde_json::to_string_pretty(ledger)?.as_bytes())
+    }
+
     fn remove_files_except(
         &self,
         id: &str,

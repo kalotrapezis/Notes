@@ -1,6 +1,6 @@
 [package]
 name = "notes"
-version = "0.0.1"
+version = "0.0.3"
 edition = "2021"
 description = "GTK4 notes app for Linux that also hosts a WebDAV sync server"
 license = "AGPL-3.0-or-later"
@@ -26,6 +26,7 @@ notify = "7"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sourceview5 = "0.9"
 rand = "0.10.2"
+ureq = "2"
 
 [package.metadata.deb]
 maintainer = "Notes contributors"

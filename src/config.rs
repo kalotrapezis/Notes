@@ -31,6 +31,15 @@ pub struct Config {
     /// running, so the phone can keep syncing. No tray icon — relaunching the
     /// app raises the hidden window.
     pub run_in_background: bool,
+    /// Client mode: the remote WebDAV server this machine syncs *to*, for a
+    /// vault hosted elsewhere (another PC, a NAS, a hosted DAV account). Empty
+    /// means client mode is off and this machine only hosts its own server.
+    pub remote_url: String,
+    pub remote_username: String,
+    pub remote_password: String,
+    /// Minutes between automatic syncs. `0` means manual only.
+    pub sync_interval_minutes: u32,
+
     /// Saved per-network server configurations ("Home", "Work", "On road").
     /// When the active network changes and a profile's network matches, its
     /// server settings are applied automatically.
@@ -80,6 +89,10 @@ impl Default for Config {
             sort_field: "updated".to_string(),
             sort_ascending: false,
             run_in_background: false,
+            remote_url: String::new(),
+            remote_username: String::new(),
+            remote_password: String::new(),
+            sync_interval_minutes: 0,
             server_profiles: Vec::new(),
         }
     }
@@ -145,6 +158,39 @@ impl Config {
             "archived" => 2,
             _ => 0,
         }
+    }
+
+    /// A client for the configured remote, or `None` when client mode is off.
+    pub fn remote_client(&self) -> Option<crate::webdav::Client> {
+        let url = self.remote_url.trim();
+        (!url.is_empty()).then(|| {
+            crate::webdav::Client::new(url, &self.remote_username, &self.remote_password)
+        })
+    }
+
+    /// The automatic-sync choices offered in settings, paired as (label, minutes).
+    pub const SYNC_INTERVAL_OPTIONS: [(&'static str, u32); 4] = [
+        ("Manually only", 0),
+        ("Every 5 minutes", 5),
+        ("Every 15 minutes", 15),
+        ("Every hour", 60),
+    ];
+
+    /// Dropdown index for the configured sync interval; an unrecognised value
+    /// (hand-edited config) falls back to manual.
+    pub fn sync_interval_index(&self) -> u32 {
+        Self::SYNC_INTERVAL_OPTIONS
+            .iter()
+            .position(|(_, m)| *m == self.sync_interval_minutes)
+            .unwrap_or(0) as u32
+    }
+
+    /// Maps a dropdown index back to an interval in minutes.
+    pub fn sync_interval_for(index: u32) -> u32 {
+        Self::SYNC_INTERVAL_OPTIONS
+            .get(index as usize)
+            .map(|(_, m)| *m)
+            .unwrap_or(0)
     }
 
     /// Snapshot of the current server fields as a named profile.

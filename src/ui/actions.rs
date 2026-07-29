@@ -239,9 +239,33 @@ pub fn connect(
         window.add_controller(keys);
     }
     // --- sidebar selection ---
+    // Collapsing or expanding a split view at a breakpoint remaps the sidebar,
+    // and GTK restores focus by advancing the cursor one row. In
+    // SelectionMode::Single a cursor move *is* a selection, so resizing used to
+    // walk the filter down a row at a time (Home → Pinned → Archived). GTK
+    // exposes no way to tell those apart after the fact, so mark the selections
+    // we asked for — a click, a key press, or `refresh_sidebar` — and treat an
+    // unmarked one as GTK's own bookkeeping: snap the highlight back to what the
+    // app state says and change nothing.
+    {
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let s = state.clone();
+        click.connect_pressed(move |_, _, _, _| s.borrow_mut().intent = true);
+        widgets.sidebar.add_controller(click);
+
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let s = state.clone();
+        keys.connect_key_pressed(move |_, _, _, _| {
+            s.borrow_mut().intent = true;
+            glib::Propagation::Proceed
+        });
+        widgets.sidebar.add_controller(keys);
+    }
     {
         let (state, widgets) = (state.clone(), widgets.clone());
-        widgets.clone().sidebar.connect_row_selected(move |_, row| {
+        widgets.clone().sidebar.connect_row_selected(move |lb, row| {
             let Some(row) = row else { return };
             if state.borrow().rebuilding {
                 return;
@@ -251,6 +275,16 @@ pub fn connect(
             else {
                 return;
             };
+            if !std::mem::take(&mut state.borrow_mut().intent) {
+                let want = state.borrow().active_target();
+                if want != super::window::SidebarTarget::decode(&raw) {
+                    if let Some(r) = row_for_target(lb, &want) {
+                        state.borrow_mut().intent = true;
+                        lb.select_row(Some(&r));
+                    }
+                }
+                return;
+            }
             let selection_cleared = {
                 let mut s = state.borrow_mut();
                 s.apply_target(&super::window::SidebarTarget::decode(&raw));
@@ -262,6 +296,25 @@ pub fn connect(
             }
             // On a collapsed layout, picking a section brings the list forward.
             widgets.outer_split.set_show_content(true);
+        });
+    }
+
+    // --- adaptive relayout ---------------------------------------------------
+    // Collapsing or expanding a split view remaps the sidebar, and GTK restores
+    // focus by advancing the cursor one row. In SelectionMode::Single a cursor
+    // move *is* a selection, so every breakpoint crossing walked the filter one
+    // row down (Home → Pinned → Archived). Same reasoning as `rebuilding`:
+    // widget churn is not user intent. Ignore selections mid-relayout, then put
+    // the real one back. Covers the note list too — it checks the same flag.
+    for split in [&widgets.outer_split, &widgets.inner_split] {
+        let (state, widgets) = (state.clone(), widgets.clone());
+        split.connect_collapsed_notify(move |_| {
+            state.borrow_mut().rebuilding = true;
+            let (state, widgets) = (state.clone(), widgets.clone());
+            glib::idle_add_local_once(move || {
+                state.borrow_mut().rebuilding = false;
+                refresh_sidebar(&state, &widgets);
+            });
         });
     }
 
@@ -660,6 +713,24 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Finds the sidebar row carrying `target`, if it is still there.
+fn row_for_target(
+    sidebar: &gtk::ListBox,
+    target: &super::window::SidebarTarget,
+) -> Option<gtk::ListBoxRow> {
+    let mut child = sidebar.first_child();
+    while let Some(w) = child {
+        if let Some(row) = w.clone().downcast::<gtk::ListBoxRow>().ok() {
+            let raw = unsafe { row.data::<String>("target") }.map(|p| unsafe { p.as_ref().clone() });
+            if raw.is_some_and(|r| super::window::SidebarTarget::decode(&r) == *target) {
+                return Some(row);
+            }
+        }
+        child = w.next_sibling();
+    }
+    None
+}
+
 pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
     use super::window::SidebarTarget;
 
@@ -765,6 +836,9 @@ pub fn refresh_sidebar(state: &Shared, widgets: &Rc<Widgets>) {
         .map(|(r, _)| r.clone());
     state.borrow_mut().rebuilding = false;
     if let Some(row) = restored.or_else(|| sidebar.row_at_index(0)) {
+        // Deliberate: the fallback row-0 case (the selected folder or tag was
+        // just deleted) has to reach the handler and change the filter.
+        state.borrow_mut().intent = true;
         sidebar.select_row(Some(&row));
     }
 }
@@ -1565,6 +1639,98 @@ pub fn start_watching(state: &Shared, widgets: &Rc<Widgets>) -> Option<notify::R
     );
 
     Some(watcher)
+}
+
+/// Runs one client-mode sync against the configured remote, off the UI thread.
+///
+/// Nothing here refreshes the note list: the sync writes into the vault the
+/// filesystem watcher is already watching, so the reload happens the same way it
+/// does when the phone uploads a note. `quiet` suppresses the "nothing to do"
+/// toast for automatic runs, which would otherwise interrupt every 5 minutes.
+pub fn sync_now(state: &Shared, widgets: &Rc<Widgets>, quiet: bool) {
+    let (dir, mirror, client, busy) = {
+        let s = state.borrow();
+        (
+            s.config.data_dir.clone(),
+            s.config.markdown_mirror,
+            s.config.remote_client(),
+            s.syncing,
+        )
+    };
+    let Some(client) = client else {
+        if !quiet {
+            super::window::toast(widgets, "No remote server set — add one in Settings");
+        }
+        return;
+    };
+    if busy {
+        return; // a run is already going; two would race over the same files
+    }
+    state.borrow_mut().syncing = true;
+
+    let (state, widgets) = (state.clone(), widgets.clone());
+    glib::spawn_future_local(async move {
+        let result = gtk::gio::spawn_blocking(move || {
+            let mut store = crate::store::Store::new(dir)?;
+            store.markdown_mirror = mirror;
+            crate::sync::run_once(&store, &client)
+        })
+        .await;
+
+        {
+            let mut s = state.borrow_mut();
+            s.syncing = false;
+            s.last_sync = crate::model::now_millis();
+        }
+        match result {
+            Ok(Ok(summary)) => {
+                let moved = summary.pulled + summary.pushed;
+                let removed = summary.deleted_local + summary.deleted_remote;
+                if !summary.failed.is_empty() {
+                    // The run still applied everything it could; say what broke
+                    // rather than pretending it all worked.
+                    eprintln!("sync problems: {}", summary.failed.join("; "));
+                    super::window::toast(
+                        &widgets,
+                        &format!("Synced with {} problem(s) — see terminal", summary.failed.len()),
+                    );
+                } else if moved == 0 && removed == 0 {
+                    if !quiet {
+                        super::window::toast(&widgets, "Already up to date");
+                    }
+                } else {
+                    super::window::toast(
+                        &widgets,
+                        &format!("Synced — {} in, {} out", summary.pulled, summary.pushed),
+                    );
+                }
+            }
+            Ok(Err(e)) => super::window::toast(&widgets, &format!("Sync failed: {e}")),
+            Err(_) => super::window::toast(&widgets, "Sync failed: worker thread died"),
+        }
+    });
+}
+
+/// Ticks once a minute and syncs when the configured interval has elapsed.
+///
+/// Deliberately re-reads the config each tick instead of rescheduling itself
+/// when the setting changes — changing the interval then just works, with no
+/// timer to tear down.
+pub fn start_auto_sync(state: &Shared, widgets: &Rc<Widgets>) {
+    let (state, widgets) = (state.clone(), widgets.clone());
+    glib::timeout_add_seconds_local(60, move || {
+        let due = {
+            let s = state.borrow();
+            let every = s.config.sync_interval_minutes;
+            every > 0
+                && crate::model::now_millis() - s.last_sync >= i64::from(every) * 60_000
+                && s.config.remote_client().is_some()
+        };
+        if due {
+            sync_now(&state, &widgets, true);
+        }
+        glib::ControlFlow::Continue
+    });
 }
 
 pub fn set_server_running(state: &Shared, widgets: &Rc<Widgets>, run: bool) {

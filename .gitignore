@@ -1,6 +1,5 @@
 /target
 /upstream
-Cargo.lock
 
 # Personal note vaults — never commit
 # personal vaults, if you drop one here again
